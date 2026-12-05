@@ -41,6 +41,24 @@ export function localizeNote(n: ReleaseNote, lang: Lang): LocalReleaseNote {
  */
 export const RELEASE_NOTES: ReleaseNote[] = [
   {
+    version: '1.13.2',
+    date: '2026-12-05',
+    fixed: {
+      ko: ['화면 공유 중 공유하는 사람의 목소리가 끊기거나 늦게 들리던 문제를 고쳤습니다'],
+      en: ["Fixed the presenter's voice cutting out or lagging during screen sharing"],
+    },
+    changed: {
+      ko: [
+        '화면 공유는 목소리가 끊기지 않도록 글씨는 선명하게 두고 초당 장수를 줄였습니다(움직이는 화면은 조금 덜 부드러울 수 있습니다)',
+        '설치된 PC 수를 세기 위해, 앱을 켤 때 무작위 번호·앱 버전·Windows 버전을 회사 서버로 보냅니다(이름·컴퓨터 이름은 보내지 않으며, IP 주소는 기록하지 않습니다)',
+      ],
+      en: [
+        'Screen sharing now sends fewer frames per second so voices stay clear; text stays sharp, but moving content may look less smooth',
+        'To count installed PCs, the app sends a random number, the app version and the Windows version to the company server when it starts (no name or computer name is sent, and IP addresses are not recorded)',
+      ],
+    },
+  },
+  {
     version: '1.13.1',
     date: '2026-11-16',
     fixed: {
