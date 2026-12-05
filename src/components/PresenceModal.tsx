@@ -18,7 +18,7 @@ const REFRESH_MS = 10000;
 const STR = {
   ko: {
     title: '👥 접속 현황 (관리자 전용)',
-    subtitle: '실시간 정보는 저장되지 않으며, 통계는 익명 숫자만 집계됩니다',
+    subtitle: '실시간 목록의 이름·IP·위치는 저장되지 않으며, 방 코드·인원수, 나라·버전별 합계 숫자와 설치 기록(무작위 번호·버전·OS·받은 시각·날 수)만 저장됩니다',
     close: '닫기',
     tabLive: (n: number) => `🟢 현재 접속 (${n})`,
     tabStats: '📊 사용 통계',
@@ -27,7 +27,7 @@ const STR = {
     fetchError: '접속 현황을 가져오지 못했습니다.',
     noParticipants: '현재 접속 중인 사용자가 없습니다.',
     peopleUnit: '명',
-    liveNote: '⏱ 10초마다 자동 새로고침 · 이 정보는 어디에도 저장되지 않습니다',
+    liveNote: '⏱ 10초마다 자동 새로고침 · 이 목록의 이름·IP·위치는 저장되지 않습니다',
     totalJoins: '누적 접속 횟수',
     totalMinutes: '누적 사용 시간',
     byCountry: '국가별 접속',
@@ -47,7 +47,7 @@ const STR = {
   },
   en: {
     title: '👥 Presence (Admin Only)',
-    subtitle: 'Live data is not stored; statistics only aggregate anonymous counts',
+    subtitle: 'Names, IPs and locations in the live list are not stored; only room codes, head counts, totals by country and version, and install records (random number, version, OS, times and days received) are stored',
     close: 'Close',
     tabLive: (n: number) => `🟢 Currently Online (${n})`,
     tabStats: '📊 Usage Stats',
@@ -56,7 +56,7 @@ const STR = {
     fetchError: 'Failed to load presence data.',
     noParticipants: 'No users are currently online.',
     peopleUnit: '',
-    liveNote: '⏱ Auto-refreshes every 10 seconds · this information is not stored anywhere',
+    liveNote: '⏱ Auto-refreshes every 10 seconds · the names, IPs and locations in this list are not stored',
     totalJoins: 'Total Joins',
     totalMinutes: 'Total Usage Time',
     byCountry: 'By Country',
