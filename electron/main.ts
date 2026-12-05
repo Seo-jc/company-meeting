@@ -1,4 +1,5 @@
-import { app, BrowserWindow, ipcMain, desktopCapturer, session, dialog, shell } from 'electron';
+import { app, BrowserWindow, ipcMain, desktopCapturer, session, dialog, shell, net } from 'electron';
+import { sendInstallPing } from './installPing';
 import { isAbsolute, join } from 'path';
 import { promises as fsp } from 'fs';
 import type { FileHandle } from 'fs/promises';
@@ -202,6 +203,19 @@ app.whenReady().then(() => {
       console.warn('[cleanup] failed:', err);
     });
   }, 8000);
+
+  // Anonymous install counter (packaged builds only unless forced for testing).
+  if (app.isPackaged || process.env.PM_PING_FORCE === '1') {
+    setTimeout(() => {
+      sendInstallPing({
+        userDataDir: app.getPath('userData'),
+        appVersion: app.getVersion(),
+        url: process.env.PM_PING_URL || 'https://meet-sig.jcseo.workers.dev/api/ping',
+        fetchImpl: (u, init) => net.fetch(u, init),
+        osText: (process.platform === 'win32' ? 'Windows' : process.platform) + ' ' + os.release(),
+      }).catch(() => {});
+    }, 10000);
+  }
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
