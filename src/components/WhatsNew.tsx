@@ -18,6 +18,10 @@ const STR = {
     tagChanged: '변경',
     showAllHistory: '📋 이전 버전 변경 이력 전부 보기',
     confirm: '확인',
+    firstRunEyebrow: 'PikMeeting',
+    firstRunTitle: '처음 사용 안내',
+    firstRunBody:
+      '설치된 PC 수를 세기 위해, 앱을 켤 때 무작위 번호·앱 버전·Windows 버전을 회사 서버로 보냅니다. 이름·컴퓨터 이름은 보내지 않으며, IP 주소는 기록하지 않습니다.',
   },
   en: {
     updateComplete: '🎉 Update complete',
@@ -31,6 +35,10 @@ const STR = {
     tagChanged: 'Changed',
     showAllHistory: '📋 View all previous version history',
     confirm: 'OK',
+    firstRunEyebrow: 'PikMeeting',
+    firstRunTitle: 'Before you start',
+    firstRunBody:
+      'To count installed PCs, the app sends a random number, the app version and the Windows version to the company server when it starts. No name or computer name is sent, and IP addresses are not recorded.',
   },
 };
 
@@ -47,6 +55,8 @@ export default function WhatsNew({ forceShow, onClose }: Props) {
   const [open, setOpen] = useState(false);
   const [notes, setNotes] = useState<ReleaseNote[]>([]);
   const [showAll, setShowAll] = useState(false);
+  // Brand-new install: a one-time short notice instead of the changelog.
+  const [firstRun, setFirstRun] = useState(false);
 
   useEffect(() => {
     if (forceShow) {
@@ -76,8 +86,9 @@ export default function WhatsNew({ forceShow, onClose }: Props) {
         return;
       }
 
-      // True first install: silently record and skip.
-      localStorage.setItem(SEEN_KEY, currentVersion);
+      // True first install: show the short first-run notice once (the version is recorded when it is closed).
+      setFirstRun(true);
+      setOpen(true);
       return;
     }
 
@@ -106,6 +117,38 @@ export default function WhatsNew({ forceShow, onClose }: Props) {
   };
 
   if (!open) return null;
+
+  if (firstRun) {
+    return (
+      <div className="whatsnew-backdrop" onClick={handleClose} role="dialog" aria-modal="true">
+        <div className="whatsnew-modal" onClick={(e) => e.stopPropagation()}>
+          <header className="whatsnew-header">
+            <div>
+              <div className="whatsnew-eyebrow">{t.firstRunEyebrow}</div>
+              <h2>{t.firstRunTitle}</h2>
+            </div>
+            <button
+              type="button"
+              className="whatsnew-close"
+              onClick={handleClose}
+              aria-label={t.close}
+              title={t.closeEsc}
+            >
+              ✕
+            </button>
+          </header>
+          <div className="whatsnew-body">
+            <p className="whatsnew-highlight" style={{ wordBreak: 'keep-all' }}>{t.firstRunBody}</p>
+          </div>
+          <footer className="whatsnew-footer">
+            <button type="button" className="btn btn-primary" onClick={handleClose}>
+              {t.confirm}
+            </button>
+          </footer>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="whatsnew-backdrop" onClick={handleClose} role="dialog" aria-modal="true">
