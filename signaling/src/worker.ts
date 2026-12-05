@@ -518,6 +518,11 @@ const REPORT_MAX_BODY_BYTES = 256 * 1024;
 /** An over-limit report body is read-and-discarded up to this much so the sender receives the reply (see readTextLimited). */
 const REPORT_DRAIN_BYTES = 4 * 1024 * 1024;
 
+const PING_MAX_BODY_BYTES = 1024;
+const PING_DRAIN_BYTES = 16 * 1024;
+const INSTALL_ID_RE = /^[A-Za-z0-9-]{8,64}$/;
+const INSTALL_OS_MAX = 40;
+
 function jsonHeaders(extra: Record<string, string> = {}): Record<string, string> {
   return { 'Content-Type': 'application/json', ...CORS_HEADERS, ...extra };
 }
@@ -734,6 +739,44 @@ export default {
       });
     }
     // ============== End bug reports API ==============
+
+    // ============== Install ping (public, anonymous) ==============
+    // Size and shape are checked here only; counting happens in PresenceDO. Anything unusable is answered 200 + dropped
+    // (never 4xx — the app must not resend).
+    if (url.pathname === '/api/ping' && request.method === 'POST') {
+      const dropped = () => new Response(JSON.stringify({ ok: true, dropped: true }), { headers: jsonHeaders() });
+      const text = await readTextLimited(request, PING_MAX_BODY_BYTES, PING_DRAIN_BYTES);
+      if (text === null) return dropped();
+      let raw: unknown;
+      try {
+        raw = JSON.parse(text);
+      } catch {
+        return dropped();
+      }
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return dropped();
+      const r = raw as Record<string, unknown>;
+      if (typeof r.id !== 'string' || !INSTALL_ID_RE.test(r.id)) return dropped();
+      const clean = {
+        id: r.id,
+        version: typeof r.version === 'string' && VERSION_RE.test(r.version) ? r.version : '?',
+        os: typeof r.os === 'string' ? cut(r.os, INSTALL_OS_MAX) : '',
+      };
+      try {
+        const resp = await env.PRESENCE.get(env.PRESENCE.idFromName('global')).fetch(
+          new Request('https://internal/ping', {
+            method: 'POST',
+            body: JSON.stringify(clean),
+            // A fresh internal request: the IP/64 header is set here (memory-only counting in the object), never copied from the caller.
+            headers: { 'X-Radar-Ip64': clientKeyOf(request) },
+          })
+        );
+        if (!resp.ok) return dropped();
+        return new Response(await resp.text(), { headers: jsonHeaders() });
+      } catch {
+        return dropped();
+      }
+    }
+    // ============== End install ping ==============
 
     // ============== Presence (realtime, NOT persisted) ==============
     if (url.pathname === '/api/presence' && request.method === 'POST') {
@@ -2077,8 +2120,34 @@ type HoldShape = { t: number; counts: Record<string, number>; stats: StatsShape;
 /** Most room codes remembered at once: anyone can open /room/<any code>, so the room counter must not grow without end. */
 const MAX_ROOM_COUNTS = 5000;
 
+// Install counting (kept apart from the meeting stats above: own storage keys, own write budget, no hold/dirty logic).
+const INST_PREFIX = 'inst:';
+const INST_SINCE_KEY = 'meta:instSince';
+const INST_SKIPPED_KEY = 'meta:instSkipped';
+const INST_BUDGET_KEY = 'meta:budget:ping';
+const INST_MAX = 1000;
+const INST_BUDGET_HOUR = 300; // rows per hour
+const INST_BUDGET_DAY = 3000; // rows per day
+const PING_IP_PER_MIN = 300;
+const PING_IP_NEW_PER_DAY = 100;
+const PING_MAP_MAX = 5000;
+/**
+ * One installation. first/last = ms; last = time of the last stored signal (stored at most once per Korea date unless version/os change);
+ * count = number of Korea dates on which a signal was stored (not the number of signals).
+ */
+type InstRecord = { first: number; last: number; count: number; version: string; os: string };
+
 export class PresenceDO {
   private state: DurableObjectState;
+  // Install counting state (memory copy of the 'inst:' rows; loaded once per wake-up).
+  private instLoaded: Promise<void> | null = null;
+  private inst = new Map<string, InstRecord>();
+  private instSince: string | null = null;
+  private instSkipped = 0;
+  private instBud = new WriteBudget(INST_BUDGET_HOUR, INST_BUDGET_DAY, Date.now());
+  // Per IP/64, memory only (never stored or returned).
+  private pingMin = new Map<string, { start: number; n: number }>();
+  private pingDay = new Map<string, { day: string; n: number }>();
   // The three stored values live in memory once loaded (this object is their only writer). Every join/leave changes
   // memory and is written through at once while the write budget has room; over the budget the change is only held in
   // memory (dirty) and goes out with the next write that fits. Nothing is lost unless the object is evicted while holding.
@@ -2196,9 +2265,139 @@ export class PresenceDO {
     this.bud.markSaved(now);
   }
 
+  private loadInst(): Promise<void> {
+    if (!this.instLoaded) {
+      this.instLoaded = (async () => {
+        const st = this.state.storage;
+        const rows = await st.list<InstRecord>({ prefix: INST_PREFIX, limit: INST_MAX });
+        const since = await st.get<string>(INST_SINCE_KEY);
+        const skipped = await st.get<number>(INST_SKIPPED_KEY);
+        const bud = await st.get(INST_BUDGET_KEY);
+        const num = (x: unknown) => (typeof x === 'number' && Number.isFinite(x) ? x : 0);
+        for (const [k, v] of rows) {
+          if (!v || typeof v !== 'object') continue;
+          this.inst.set(k.slice(INST_PREFIX.length), {
+            first: num(v.first),
+            last: num(v.last),
+            count: num(v.count),
+            version: typeof v.version === 'string' ? v.version : '?',
+            os: typeof v.os === 'string' ? v.os : '',
+          });
+        }
+        this.instSince = typeof since === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(since) ? since : null;
+        this.instSkipped = Math.max(0, Math.floor(num(skipped)));
+        this.instBud.load(bud);
+      })().catch((e) => {
+        this.instLoaded = null; // tried again with the next request
+        throw e;
+      });
+    }
+    return this.instLoaded;
+  }
+
+  /** Fixed-window counter per key; false = over the limit. A full table refuses keys it does not know. */
+  private tick<V extends { n: number }>(m: Map<string, V>, key: string, fresh: () => V, expired: (v: V) => boolean, max: number): boolean {
+    let v = m.get(key);
+    if (v && expired(v)) v = undefined;
+    if (!v) {
+      if (m.size >= PING_MAP_MAX) {
+        for (const [k, x] of m) if (expired(x)) m.delete(k);
+        if (m.size >= PING_MAP_MAX) return false;
+      }
+      v = fresh();
+      m.set(key, v);
+    }
+    if (v.n >= max) return false;
+    v.n += 1;
+    return true;
+  }
+
+  private async handlePing(request: Request): Promise<Response> {
+    const ok = (dropped: boolean) =>
+      new Response(JSON.stringify(dropped ? { ok: true, dropped: true } : { ok: true }), { headers: { 'Content-Type': 'application/json' } });
+    let body: { id?: unknown; version?: unknown; os?: unknown };
+    try {
+      body = (await request.json()) as typeof body;
+    } catch {
+      return ok(true);
+    }
+    if (!body || typeof body !== 'object') return ok(true);
+    if (typeof body.id !== 'string' || !INSTALL_ID_RE.test(body.id)) return ok(true);
+    const id = body.id;
+    const version = typeof body.version === 'string' && VERSION_RE.test(body.version) ? body.version : '?';
+    const os = typeof body.os === 'string' ? cut(body.os, INSTALL_OS_MAX) : '';
+    const ip = request.headers.get('X-Radar-Ip64') ?? 'unknown';
+    const now = Date.now();
+    const today = dayKey(now);
+
+    if (!this.tick(this.pingMin, ip, () => ({ start: now, n: 0 }), (v) => now - v.start >= 60_000, PING_IP_PER_MIN)) return ok(true);
+    try {
+      await this.loadInst();
+    } catch {
+      return ok(true);
+    }
+
+    const cur = this.inst.get(id);
+    const st = this.state.storage;
+    if (cur) {
+      const sameDay = dayKey(cur.last) === today;
+      if (sameDay && cur.version === version && cur.os === os) return ok(false); // nothing new: no write
+      const next: InstRecord = { ...cur, last: now, version, os, count: sameDay ? cur.count : cur.count + 1 };
+      const rows = 2; // the record + the budget row
+      if (this.instBud.check(rows, now) !== null) return ok(true);
+      try {
+        await st.put({ [INST_PREFIX + id]: next, [INST_BUDGET_KEY]: this.instBud.after(rows, now) });
+      } catch {
+        return ok(true);
+      }
+      this.instBud.commit(rows, now);
+      this.inst.set(id, next);
+      return ok(false);
+    }
+
+    // A new installation.
+    const dayExpired = (v: { day: string }) => v.day !== today;
+    const used = this.pingDay.get(ip);
+    if (used && !dayExpired(used) && used.n >= PING_IP_NEW_PER_DAY) return ok(true);
+    if (this.inst.size >= INST_MAX) {
+      // Full: nothing is recorded, only the number of ones left out (a left-out PC that pings again is counted again).
+      const rows = 2;
+      if (this.instBud.check(rows, now) !== null) return ok(true);
+      const skipped = this.instSkipped + 1;
+      try {
+        await st.put({ [INST_SKIPPED_KEY]: skipped, [INST_BUDGET_KEY]: this.instBud.after(rows, now) });
+      } catch {
+        return ok(true);
+      }
+      this.instBud.commit(rows, now);
+      this.instSkipped = skipped;
+      return ok(true);
+    }
+    const rec: InstRecord = { first: now, last: now, count: 1, version, os };
+    const puts: Record<string, unknown> = { [INST_PREFIX + id]: rec };
+    const setSince = this.instSince === null;
+    if (setSince) puts[INST_SINCE_KEY] = today;
+    const rows = Object.keys(puts).length + 1;
+    if (this.instBud.check(rows, now) !== null) return ok(true);
+    puts[INST_BUDGET_KEY] = this.instBud.after(rows, now);
+    if (!this.tick(this.pingDay, ip, () => ({ day: today, n: 0 }), dayExpired, PING_IP_NEW_PER_DAY)) return ok(true);
+    this.inst.set(id, rec); // reserved before the put so a second request for the same id sees it
+    try {
+      await st.put(puts);
+    } catch {
+      this.inst.delete(id);
+      return ok(true);
+    }
+    this.instBud.commit(rows, now);
+    if (setSince) this.instSince = today;
+    return ok(false);
+  }
+
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
     const path = url.pathname;
+
+    if (path === '/ping' && request.method === 'POST') return this.handlePing(request);
 
     if (path === '/join' && request.method === 'POST') {
       const body = (await request.json()) as {
@@ -2322,6 +2521,21 @@ export class PresenceDO {
       await this.settleHeld(Date.now());
       const stats = this.stats;
       const s2 = this.s2;
+      // Install counts come from the memory copy of the 'inst:' rows (read from storage once per wake-up, not on every poll).
+      let instPart: Record<string, unknown> = {};
+      try {
+        await this.loadInst();
+        const nowMs = Date.now();
+        let day = 0;
+        let week = 0;
+        for (const r of this.inst.values()) {
+          if (r.last >= nowMs - 86400_000) day += 1;
+          if (r.last >= nowMs - 7 * 86400_000) week += 1;
+        }
+        instPart = { installs: this.inst.size, active_today: day, active_week: week, skipped_new: this.instSkipped, installs_since: this.instSince };
+      } catch {
+        // install counts unavailable: the meeting stats are still answered without them
+      }
       return new Response(
         JSON.stringify({
           api: 2,
@@ -2331,6 +2545,7 @@ export class PresenceDO {
           byCountryDay: s2.byCountryDay,
           byVersionDay: s2.byVersionDay,
           throttled: this.bud.throttledOut(), // the worker front adds the report object's own counts (see /api/stats)
+          ...instPart,
         }),
         {
           headers: { 'Content-Type': 'application/json' },
