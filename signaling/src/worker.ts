@@ -750,7 +750,12 @@ export default {
     // (never 4xx).
     if (url.pathname === '/api/ping' && request.method === 'POST') {
       const dropped = () => new Response(JSON.stringify({ ok: true, dropped: true }), { headers: jsonHeaders() });
-      const text = await readTextLimited(request, PING_MAX_BODY_BYTES, PING_DRAIN_BYTES);
+      let text: string | null;
+      try {
+        text = await readTextLimited(request, PING_MAX_BODY_BYTES, PING_DRAIN_BYTES);
+      } catch {
+        return dropped(); // e.g. the connection dropped while the body was being sent
+      }
       if (text === null) return dropped();
       let raw: unknown;
       try {
@@ -2132,9 +2137,10 @@ type HoldShape = { t: number; counts: Record<string, number>; stats: StatsShape;
 const MAX_ROOM_COUNTS = 5000;
 
 // Install counting (kept apart from the meeting stats above: own storage keys, own write budget, no hold/dirty logic).
-const INST_PREFIX = 'inst:';
-const INST_SINCE_KEY = 'meta:instSince';
-const INST_SKIPPED_KEY = 'meta:instSkipped';
+// All install records live in ONE storage value (INST_KEY), so a wake-up reads 2 rows (this + the budget) however many installs
+// there are, and every write is 2 rows (this + the budget). One row per install would cost up to INST_MAX row reads per wake-up.
+const INST_KEY = 'meta:installs';
+const INST_ROWS = 2; // rows per write: INST_KEY + INST_BUDGET_KEY
 const INST_BUDGET_KEY = 'meta:budget:ping';
 const INST_MAX = 1000;
 const INST_BUDGET_HOUR = 1000; // rows per hour
@@ -2148,10 +2154,12 @@ const PING_MAP_MAX = 5000;
  * count = number of Korea dates on which a signal was stored (not the number of signals).
  */
 type InstRecord = { first: number; last: number; count: number; version: string; os: string };
+/** The value stored under INST_KEY. since = first Korea date a record was stored (null = none yet); skipped = signals left out because of the cap. */
+type InstBlob = { since: string | null; skipped: number; recs: Record<string, InstRecord> };
 
 export class PresenceDO {
   private state: DurableObjectState;
-  // Install counting state (memory copy of the 'inst:' rows; loaded once per wake-up).
+  // Install counting state (memory copy of the INST_KEY value; loaded once per wake-up).
   private instLoaded: Promise<void> | null = null;
   private inst = new Map<string, InstRecord>();
   private instSince: string | null = null;
@@ -2280,31 +2288,42 @@ export class PresenceDO {
   private loadInst(): Promise<void> {
     if (!this.instLoaded) {
       this.instLoaded = (async () => {
-        const st = this.state.storage;
-        const rows = await st.list<InstRecord>({ prefix: INST_PREFIX, limit: INST_MAX });
-        const since = await st.get<string>(INST_SINCE_KEY);
-        const skipped = await st.get<number>(INST_SKIPPED_KEY);
-        const bud = await st.get(INST_BUDGET_KEY);
-        const num = (x: unknown) => (typeof x === 'number' && Number.isFinite(x) ? x : 0);
-        for (const [k, v] of rows) {
-          if (!v || typeof v !== 'object') continue;
-          this.inst.set(k.slice(INST_PREFIX.length), {
-            first: num(v.first),
-            last: num(v.last),
-            count: num(v.count),
-            version: typeof v.version === 'string' ? v.version : '?',
-            os: typeof v.os === 'string' ? v.os : '',
-          });
+        const got = await this.state.storage.get([INST_KEY, INST_BUDGET_KEY]); // 2 rows, once per wake-up
+        const raw = got.get(INST_KEY) as Partial<InstBlob> | undefined;
+        const num = (x: unknown) => (typeof x === 'number' && Number.isFinite(x) && x >= 0 ? x : 0);
+        const list: Array<[string, InstRecord]> = [];
+        const recs = raw && typeof raw === 'object' ? raw.recs : undefined;
+        if (recs && typeof recs === 'object' && !Array.isArray(recs)) {
+          for (const [id, v] of Object.entries(recs as Record<string, InstRecord>)) {
+            if (!INSTALL_ID_RE.test(id) || !v || typeof v !== 'object') continue;
+            list.push([id, { first: num(v.first), last: num(v.last), count: num(v.count), version: typeof v.version === 'string' ? v.version : '?', os: typeof v.os === 'string' ? v.os : '' }]);
+          }
         }
+        if (list.length > INST_MAX) list.sort((x, y) => y[1].last - x[1].last); // keep the most recently seen INST_MAX
+        this.inst = new Map(list.slice(0, INST_MAX));
+        const since = raw && typeof raw === 'object' ? raw.since : undefined;
+        const skipped = raw && typeof raw === 'object' ? raw.skipped : undefined;
         this.instSince = typeof since === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(since) ? since : null;
-        this.instSkipped = Math.max(0, Math.floor(num(skipped)));
-        this.instBud.load(bud);
+        this.instSkipped = typeof skipped === 'number' && Number.isInteger(skipped) && skipped >= 0 ? skipped : 0;
+        this.instBud.load(got.get(INST_BUDGET_KEY));
       })().catch((e) => {
         this.instLoaded = null; // tried again with the next request
         throw e;
       });
     }
     return this.instLoaded;
+  }
+
+  /** The install state as a fresh plain object built from memory (what INST_KEY holds). */
+  private instBlob(): InstBlob {
+    const recs: Record<string, InstRecord> = {};
+    for (const [id, r] of this.inst) recs[id] = { first: r.first, last: r.last, count: r.count, version: r.version, os: r.os };
+    return { since: this.instSince, skipped: this.instSkipped, recs };
+  }
+
+  /** The one write shape: the install value + the budget row, in a single put. Memory is changed by the caller first; rejects if the put fails. */
+  private saveInst(now: number): Promise<void> {
+    return this.state.storage.put({ [INST_KEY]: this.instBlob(), [INST_BUDGET_KEY]: this.instBud.after(INST_ROWS, now) });
   }
 
   /** Fixed-window counter per key; false = over the limit. A full table is cleared and counting starts over (writes are limited by their own budget). */
@@ -2350,20 +2369,19 @@ export class PresenceDO {
     }
 
     const cur = this.inst.get(id);
-    const st = this.state.storage;
     if (cur) {
       // At most one stored update per installation per Korea date (a version or OS change shows from the next day on).
       if (dayKey(cur.last) === today) return ok(false);
       const next: InstRecord = { ...cur, last: now, version, os, count: cur.count + 1 };
-      const rows = 2; // the record + the budget row
-      if (this.instBud.check(rows, now) !== null) return ok(true);
+      if (this.instBud.check(INST_ROWS, now) !== null) return ok(true);
+      this.inst.set(id, next); // reserved before the put so a second request for the same id sees it
       try {
-        await st.put({ [INST_PREFIX + id]: next, [INST_BUDGET_KEY]: this.instBud.after(rows, now) });
+        await this.saveInst(now);
       } catch {
+        if (this.inst.get(id) === next) this.inst.set(id, cur); // only undo my own change
         return ok(true);
       }
-      this.instBud.commit(rows, now);
-      this.inst.set(id, next);
+      this.instBud.commit(INST_ROWS, now);
       return ok(false);
     }
 
@@ -2384,51 +2402,45 @@ export class PresenceDO {
       let oldRec: InstRecord | null = null;
       for (const [k, v] of this.inst) if (!oldRec || v.last < oldRec.last) { oldId = k; oldRec = v; }
       if (oldId !== null && oldRec && now - oldRec.last > INST_STALE_DAYS * 86400_000) {
-        const rows = 3; // delete + new record + budget row
-        if (this.instBud.check(rows, now) !== null) return ok(true);
+        if (this.instBud.check(INST_ROWS, now) !== null) return ok(true);
         if (!this.tick(this.pingDay, ip, () => ({ day: today, n: 0 }), dayExpired, PING_IP_NEW_PER_DAY)) return refuseNew();
         this.inst.delete(oldId);
         this.inst.set(id, rec); // memory first so a concurrent request sees the new state
         try {
-          // Both writes are issued in the same turn (no await between), so they are stored together.
-          await Promise.all([st.delete(INST_PREFIX + oldId), st.put({ [INST_PREFIX + id]: rec, [INST_BUDGET_KEY]: this.instBud.after(rows, now) })]);
+          await this.saveInst(now); // one put holds both the removal and the new record
         } catch {
-          this.inst.delete(id);
-          this.inst.set(oldId, oldRec);
+          if (this.inst.get(id) === rec) this.inst.delete(id); // only undo my own changes
+          if (!this.inst.has(oldId)) this.inst.set(oldId, oldRec);
           return ok(true);
         }
-        this.instBud.commit(rows, now);
+        this.instBud.commit(INST_ROWS, now);
         return ok(false);
       }
-      const rows = 2;
-      if (this.instBud.check(rows, now) !== null) return ok(true);
+      if (this.instBud.check(INST_ROWS, now) !== null) return ok(true);
       if (!this.tick(this.pingDay, ip, () => ({ day: today, n: 0 }), dayExpired, PING_IP_NEW_PER_DAY)) return refuseNew();
-      const skipped = this.instSkipped + 1;
+      this.instSkipped += 1;
       try {
-        await st.put({ [INST_SKIPPED_KEY]: skipped, [INST_BUDGET_KEY]: this.instBud.after(rows, now) });
+        await this.saveInst(now);
       } catch {
+        this.instSkipped -= 1; // only undo my own count
         return ok(true);
       }
-      this.instBud.commit(rows, now);
-      this.instSkipped = skipped;
+      this.instBud.commit(INST_ROWS, now);
       return ok(true);
     }
-    const puts: Record<string, unknown> = { [INST_PREFIX + id]: rec };
-    const setSince = this.instSince === null;
-    if (setSince) puts[INST_SINCE_KEY] = today;
-    const rows = Object.keys(puts).length + 1;
-    if (this.instBud.check(rows, now) !== null) return ok(true);
-    puts[INST_BUDGET_KEY] = this.instBud.after(rows, now);
+    if (this.instBud.check(INST_ROWS, now) !== null) return ok(true);
     if (!this.tick(this.pingDay, ip, () => ({ day: today, n: 0 }), dayExpired, PING_IP_NEW_PER_DAY)) return refuseNew();
+    const setSince = this.instSince === null;
+    if (setSince) this.instSince = today;
     this.inst.set(id, rec); // reserved before the put so a second request for the same id sees it
     try {
-      await st.put(puts);
+      await this.saveInst(now);
     } catch {
-      this.inst.delete(id);
+      if (this.inst.get(id) === rec) this.inst.delete(id); // only undo my own changes
+      if (setSince && this.instSince === today) this.instSince = null;
       return ok(true);
     }
-    this.instBud.commit(rows, now);
-    if (setSince) this.instSince = today;
+    this.instBud.commit(INST_ROWS, now);
     return ok(false);
   }
 
@@ -2560,7 +2572,7 @@ export class PresenceDO {
       await this.settleHeld(Date.now());
       const stats = this.stats;
       const s2 = this.s2;
-      // Install counts come from the memory copy of the 'inst:' rows (read from storage once per wake-up, not on every poll).
+      // Install counts come from the memory copy of the INST_KEY value (read from storage once per wake-up, not on every poll).
       let instPart: Record<string, unknown> = {};
       try {
         await this.loadInst();
