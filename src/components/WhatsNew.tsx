@@ -60,6 +60,8 @@ export default function WhatsNew({ forceShow, onClose }: Props) {
 
   useEffect(() => {
     if (forceShow) {
+      // App reuses this same instance for the history button, so a first-run notice seen earlier must not stay switched on.
+      setFirstRun(false);
       setNotes(RELEASE_NOTES);
       setShowAll(true);
       setOpen(true);
