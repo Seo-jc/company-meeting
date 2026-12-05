@@ -1592,6 +1592,12 @@ class WriteBudget {
     this.dirty = true;
     return Math.max(1, Math.ceil(((this.s.hr + 1) * BUDGET_HOUR_MS - now) / 1000));
   }
+  /** Count a refusal made for another reason next to the budget refusals (saved with the next put, like check()). */
+  noteRefusal(now: number): void {
+    const dk = this.roll(now);
+    this.s.thr[dk] = (this.s.thr[dk] ?? 0) + 1;
+    this.dirty = true;
+  }
   /** The counters as they will be once `rows` more rows are written — stored in the same put as the data. */
   after(rows: number, now: number): BudgetState {
     this.roll(now);
@@ -2135,7 +2141,7 @@ const INST_BUDGET_HOUR = 1000; // rows per hour
 const INST_BUDGET_DAY = 6000; // rows per day
 const INST_STALE_DAYS = 90;
 const PING_IP_PER_MIN = 300;
-const PING_IP_NEW_PER_DAY = 100;
+const PING_IP_NEW_PER_DAY = 300;
 const PING_MAP_MAX = 5000;
 /**
  * One installation. first/last = ms; last = time of the last stored signal (stored at most once per Korea date unless version/os change);
@@ -2346,9 +2352,9 @@ export class PresenceDO {
     const cur = this.inst.get(id);
     const st = this.state.storage;
     if (cur) {
-      const sameDay = dayKey(cur.last) === today;
-      if (sameDay && cur.version === version && cur.os === os) return ok(false); // nothing new: no write
-      const next: InstRecord = { ...cur, last: now, version, os, count: sameDay ? cur.count : cur.count + 1 };
+      // At most one stored update per installation per Korea date (a version or OS change shows from the next day on).
+      if (dayKey(cur.last) === today) return ok(false);
+      const next: InstRecord = { ...cur, last: now, version, os, count: cur.count + 1 };
       const rows = 2; // the record + the budget row
       if (this.instBud.check(rows, now) !== null) return ok(true);
       try {
@@ -2364,7 +2370,12 @@ export class PresenceDO {
     // A new installation.
     const dayExpired = (v: { day: string }) => v.day !== today;
     const used = this.pingDay.get(ip);
-    if (used && !dayExpired(used) && used.n >= PING_IP_NEW_PER_DAY) return ok(true);
+    // Refusals by the per-address daily limit are counted with the budget refusals (installs_throttled).
+    const refuseNew = () => {
+      this.instBud.noteRefusal(now);
+      return ok(true);
+    };
+    if (used && !dayExpired(used) && used.n >= PING_IP_NEW_PER_DAY) return refuseNew();
     const rec: InstRecord = { first: now, last: now, count: 1, version, os };
     if (this.inst.size >= INST_MAX) {
       // Full: look for the stalest record; if it is old enough it is replaced, otherwise the signal is only counted in
@@ -2375,7 +2386,7 @@ export class PresenceDO {
       if (oldId !== null && oldRec && now - oldRec.last > INST_STALE_DAYS * 86400_000) {
         const rows = 3; // delete + new record + budget row
         if (this.instBud.check(rows, now) !== null) return ok(true);
-        if (!this.tick(this.pingDay, ip, () => ({ day: today, n: 0 }), dayExpired, PING_IP_NEW_PER_DAY)) return ok(true);
+        if (!this.tick(this.pingDay, ip, () => ({ day: today, n: 0 }), dayExpired, PING_IP_NEW_PER_DAY)) return refuseNew();
         this.inst.delete(oldId);
         this.inst.set(id, rec); // memory first so a concurrent request sees the new state
         try {
@@ -2391,7 +2402,7 @@ export class PresenceDO {
       }
       const rows = 2;
       if (this.instBud.check(rows, now) !== null) return ok(true);
-      if (!this.tick(this.pingDay, ip, () => ({ day: today, n: 0 }), dayExpired, PING_IP_NEW_PER_DAY)) return ok(true);
+      if (!this.tick(this.pingDay, ip, () => ({ day: today, n: 0 }), dayExpired, PING_IP_NEW_PER_DAY)) return refuseNew();
       const skipped = this.instSkipped + 1;
       try {
         await st.put({ [INST_SKIPPED_KEY]: skipped, [INST_BUDGET_KEY]: this.instBud.after(rows, now) });
@@ -2408,7 +2419,7 @@ export class PresenceDO {
     const rows = Object.keys(puts).length + 1;
     if (this.instBud.check(rows, now) !== null) return ok(true);
     puts[INST_BUDGET_KEY] = this.instBud.after(rows, now);
-    if (!this.tick(this.pingDay, ip, () => ({ day: today, n: 0 }), dayExpired, PING_IP_NEW_PER_DAY)) return ok(true);
+    if (!this.tick(this.pingDay, ip, () => ({ day: today, n: 0 }), dayExpired, PING_IP_NEW_PER_DAY)) return refuseNew();
     this.inst.set(id, rec); // reserved before the put so a second request for the same id sees it
     try {
       await st.put(puts);
