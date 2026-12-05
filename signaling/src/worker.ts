@@ -522,6 +522,11 @@ const PING_MAX_BODY_BYTES = 1024;
 const PING_DRAIN_BYTES = 16 * 1024;
 const INSTALL_ID_RE = /^[A-Za-z0-9-]{8,64}$/;
 const INSTALL_OS_MAX = 40;
+/** Keeps only plain label characters, trims, and caps the length. */
+function cleanOs(v: unknown): string {
+  if (typeof v !== 'string') return '';
+  return cut(v.replace(/[^A-Za-z0-9 ._()\-]/g, '').trim(), INSTALL_OS_MAX);
+}
 
 function jsonHeaders(extra: Record<string, string> = {}): Record<string, string> {
   return { 'Content-Type': 'application/json', ...CORS_HEADERS, ...extra };
@@ -742,7 +747,7 @@ export default {
 
     // ============== Install ping (public, anonymous) ==============
     // Size and shape are checked here only; counting happens in PresenceDO. Anything unusable is answered 200 + dropped
-    // (never 4xx — the app must not resend).
+    // (never 4xx).
     if (url.pathname === '/api/ping' && request.method === 'POST') {
       const dropped = () => new Response(JSON.stringify({ ok: true, dropped: true }), { headers: jsonHeaders() });
       const text = await readTextLimited(request, PING_MAX_BODY_BYTES, PING_DRAIN_BYTES);
@@ -759,7 +764,7 @@ export default {
       const clean = {
         id: r.id,
         version: typeof r.version === 'string' && VERSION_RE.test(r.version) ? r.version : '?',
-        os: typeof r.os === 'string' ? cut(r.os, INSTALL_OS_MAX) : '',
+        os: cleanOs(r.os),
       };
       try {
         const resp = await env.PRESENCE.get(env.PRESENCE.idFromName('global')).fetch(
@@ -2126,8 +2131,9 @@ const INST_SINCE_KEY = 'meta:instSince';
 const INST_SKIPPED_KEY = 'meta:instSkipped';
 const INST_BUDGET_KEY = 'meta:budget:ping';
 const INST_MAX = 1000;
-const INST_BUDGET_HOUR = 300; // rows per hour
-const INST_BUDGET_DAY = 3000; // rows per day
+const INST_BUDGET_HOUR = 1000; // rows per hour
+const INST_BUDGET_DAY = 6000; // rows per day
+const INST_STALE_DAYS = 90;
 const PING_IP_PER_MIN = 300;
 const PING_IP_NEW_PER_DAY = 100;
 const PING_MAP_MAX = 5000;
@@ -2295,14 +2301,14 @@ export class PresenceDO {
     return this.instLoaded;
   }
 
-  /** Fixed-window counter per key; false = over the limit. A full table refuses keys it does not know. */
+  /** Fixed-window counter per key; false = over the limit. A full table is cleared and counting starts over (writes are limited by their own budget). */
   private tick<V extends { n: number }>(m: Map<string, V>, key: string, fresh: () => V, expired: (v: V) => boolean, max: number): boolean {
     let v = m.get(key);
     if (v && expired(v)) v = undefined;
     if (!v) {
       if (m.size >= PING_MAP_MAX) {
         for (const [k, x] of m) if (expired(x)) m.delete(k);
-        if (m.size >= PING_MAP_MAX) return false;
+        if (m.size >= PING_MAP_MAX) m.clear();
       }
       v = fresh();
       m.set(key, v);
@@ -2325,7 +2331,7 @@ export class PresenceDO {
     if (typeof body.id !== 'string' || !INSTALL_ID_RE.test(body.id)) return ok(true);
     const id = body.id;
     const version = typeof body.version === 'string' && VERSION_RE.test(body.version) ? body.version : '?';
-    const os = typeof body.os === 'string' ? cut(body.os, INSTALL_OS_MAX) : '';
+    const os = cleanOs(body.os);
     const ip = request.headers.get('X-Radar-Ip64') ?? 'unknown';
     const now = Date.now();
     const today = dayKey(now);
@@ -2359,10 +2365,33 @@ export class PresenceDO {
     const dayExpired = (v: { day: string }) => v.day !== today;
     const used = this.pingDay.get(ip);
     if (used && !dayExpired(used) && used.n >= PING_IP_NEW_PER_DAY) return ok(true);
+    const rec: InstRecord = { first: now, last: now, count: 1, version, os };
     if (this.inst.size >= INST_MAX) {
-      // Full: nothing is recorded, only the number of ones left out (a left-out PC that pings again is counted again).
+      // Full: look for the stalest record; if it is old enough it is replaced, otherwise the signal is only counted in
+      // instSkipped (signals left out because of the cap; a left-out PC that pings again is counted again).
+      let oldId: string | null = null;
+      let oldRec: InstRecord | null = null;
+      for (const [k, v] of this.inst) if (!oldRec || v.last < oldRec.last) { oldId = k; oldRec = v; }
+      if (oldId !== null && oldRec && now - oldRec.last > INST_STALE_DAYS * 86400_000) {
+        const rows = 3; // delete + new record + budget row
+        if (this.instBud.check(rows, now) !== null) return ok(true);
+        if (!this.tick(this.pingDay, ip, () => ({ day: today, n: 0 }), dayExpired, PING_IP_NEW_PER_DAY)) return ok(true);
+        this.inst.delete(oldId);
+        this.inst.set(id, rec); // memory first so a concurrent request sees the new state
+        try {
+          // Both writes are issued in the same turn (no await between), so they are stored together.
+          await Promise.all([st.delete(INST_PREFIX + oldId), st.put({ [INST_PREFIX + id]: rec, [INST_BUDGET_KEY]: this.instBud.after(rows, now) })]);
+        } catch {
+          this.inst.delete(id);
+          this.inst.set(oldId, oldRec);
+          return ok(true);
+        }
+        this.instBud.commit(rows, now);
+        return ok(false);
+      }
       const rows = 2;
       if (this.instBud.check(rows, now) !== null) return ok(true);
+      if (!this.tick(this.pingDay, ip, () => ({ day: today, n: 0 }), dayExpired, PING_IP_NEW_PER_DAY)) return ok(true);
       const skipped = this.instSkipped + 1;
       try {
         await st.put({ [INST_SKIPPED_KEY]: skipped, [INST_BUDGET_KEY]: this.instBud.after(rows, now) });
@@ -2373,7 +2402,6 @@ export class PresenceDO {
       this.instSkipped = skipped;
       return ok(true);
     }
-    const rec: InstRecord = { first: now, last: now, count: 1, version, os };
     const puts: Record<string, unknown> = { [INST_PREFIX + id]: rec };
     const setSince = this.instSince === null;
     if (setSince) puts[INST_SINCE_KEY] = today;
@@ -2526,13 +2554,17 @@ export class PresenceDO {
       try {
         await this.loadInst();
         const nowMs = Date.now();
+        const todayKey = dayKey(nowMs);
+        const weekStart = dayKey(nowMs - 6 * 86400_000);
         let day = 0;
         let week = 0;
+        // last = first stored signal of a Korea date, so Korea-date comparison is exact (today + the 6 days before).
         for (const r of this.inst.values()) {
-          if (r.last >= nowMs - 86400_000) day += 1;
-          if (r.last >= nowMs - 7 * 86400_000) week += 1;
+          const k = dayKey(r.last);
+          if (k === todayKey) day += 1;
+          if (k >= weekStart) week += 1;
         }
-        instPart = { installs: this.inst.size, active_today: day, active_week: week, skipped_new: this.instSkipped, installs_since: this.instSince };
+        instPart = { installs: this.inst.size, active_today: day, active_week: week, skipped_new: this.instSkipped, installs_since: this.instSince, installs_throttled: this.instBud.throttledOut() };
       } catch {
         // install counts unavailable: the meeting stats are still answered without them
       }
