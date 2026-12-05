@@ -136,6 +136,59 @@ function restartRetryDelay(attempt: number): number {
   );
 }
 
+// Screen-share sending limits. Every participant gets their own copy of the shared screen (one
+// connection per person), and the sharer's PC compresses each copy separately — a 1080p frame cost
+// 60–90 ms of CPU each on an i3 office PC. Those bursts delayed the sharer's own voice by up to about
+// a second. Three frames a second at full resolution keeps documents sharp and the voice steady.
+const SCREEN_MAX_FPS = 3;
+const SCREEN_MAX_BITRATE = 1_000_000; // bits per second, per participant
+const SENDER_TUNE_TRIES = 20;
+const SENDER_TUNE_RETRY_MS = 300;
+
+type SendParams = RTCRtpSendParameters & { degradationPreference?: string };
+type SendEncoding = RTCRtpEncodingParameters & { priority?: string; networkPriority?: string };
+
+/**
+ * Apply encoder settings to a sender. Right after addTrack the encodings may not exist yet, so
+ * retry briefly; give up quietly if the track has gone (sharing stopped / peer closed).
+ */
+async function tuneSender(sender: RTCRtpSender, edit: (p: SendParams) => void): Promise<void> {
+  for (let attempt = 0; attempt < SENDER_TUNE_TRIES; attempt++) {
+    if (!sender.track) return;
+    try {
+      const p = sender.getParameters() as SendParams;
+      if (p.encodings && p.encodings.length > 0) {
+        edit(p);
+        await sender.setParameters(p);
+        return;
+      }
+    } catch (err) {
+      if (attempt === SENDER_TUNE_TRIES - 1) console.warn('[webrtc] sender tuning failed', err);
+    }
+    await new Promise((r) => setTimeout(r, SENDER_TUNE_RETRY_MS));
+  }
+}
+
+function tuneScreenSender(sender: RTCRtpSender): void {
+  void tuneSender(sender, (p) => {
+    for (const e of p.encodings) {
+      e.maxFramerate = SCREEN_MAX_FPS;
+      e.maxBitrate = SCREEN_MAX_BITRATE;
+    }
+    // When short of CPU or bandwidth, send fewer frames rather than blurrier text.
+    p.degradationPreference = 'maintain-resolution';
+  });
+}
+
+function prioritizeVoice(sender: RTCRtpSender): void {
+  void tuneSender(sender, (p) => {
+    for (const e of p.encodings as SendEncoding[]) {
+      e.priority = 'high';
+      e.networkPriority = 'high';
+    }
+  });
+}
+
 export class MeshConnection {
   private states = new Map<string, PeerState>();
   private remoteStreams = new Map<string, MediaStream>();
@@ -591,7 +644,8 @@ export class MeshConnection {
     };
 
     for (const track of this.localStream.getTracks()) {
-      pc.addTrack(track, this.localStream);
+      const sender = pc.addTrack(track, this.localStream);
+      if (track.kind === 'audio') prioritizeVoice(sender);
     }
 
     // If a screen share is already in progress, send it to this (late-joining) peer too.
@@ -600,6 +654,7 @@ export class MeshConnection {
       if (screenTrack) {
         try {
           const sender = pc.addTrack(screenTrack, this.localScreenStream);
+          tuneScreenSender(sender);
           this.screenSenders.set(peerId, sender);
           console.log('[webrtc] added in-progress screen track to late joiner', peerId);
         } catch (err) {
@@ -1025,6 +1080,9 @@ export class MeshConnection {
     const videoTrack = stream.getVideoTracks()[0];
     if (!videoTrack) return;
 
+    // Tell the encoder this is screen content (text and still images), not camera video.
+    if ('contentHint' in videoTrack) videoTrack.contentHint = 'detail';
+
     // Remember the active screen stream so peers who join later also get it.
     this.localScreenStream = stream;
 
@@ -1041,6 +1099,7 @@ export class MeshConnection {
       if (this.screenSenders.has(peerId)) continue;
       try {
         const sender = state.pc.addTrack(videoTrack, stream);
+        tuneScreenSender(sender);
         this.screenSenders.set(peerId, sender);
         console.log('[webrtc] added screen track to', peerId);
       } catch (err) {

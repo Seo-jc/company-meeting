@@ -1,4 +1,4 @@
-import { Fragment, ReactNode, RefObject, useCallback, useEffect, useRef, useState } from 'react';
+import { Fragment, ReactNode, RefObject, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { SignalingClient, type AnnotationBody } from '../lib/signaling';
 import { ChatMessage, MeshConnection, RemotePeer } from '../lib/webrtc';
 import { AnnotationHub } from '../lib/annotations';
@@ -831,7 +831,7 @@ export default function MeetingRoom({
 
   const handleSpeakerSwitch = (deviceId: string) => {
     const audios = document.querySelectorAll<HTMLAudioElement>(
-      '.tile audio, .right-panel audio'
+      '.peer-audio-sink audio, .tile audio, .right-panel audio'
     );
     audios.forEach((a) => {
       if ('setSinkId' in a) {
@@ -1483,6 +1483,13 @@ export default function MeetingRoom({
 
   return (
     <div className={`meeting ${chatOpen ? 'chat-open' : ''} ${minutesOpen ? 'minutes-open' : ''}`}>
+      {/* Everyone's voice plays from here, not from inside the video tiles: enlarging or shrinking
+          a tile rebuilds it, and an audio element inside it would restart with a short gap. */}
+      <div className="peer-audio-sink" hidden>
+        {peers.map((p) => (
+          <PeerAudio key={p.peerId} stream={p.stream} />
+        ))}
+      </div>
       {recording && recordingStartTs !== null && (
         <RecordingBadge startTs={recordingStartTs} sourceLabel={recordingSourceLabel} />
       )}
@@ -2059,6 +2066,40 @@ function SelfScreenTile({
   );
 }
 
+/**
+ * Plays one participant's voice. It gets a stream holding only their audio track, so a screen
+ * share being added to or removed from that participant's stream never touches the element that
+ * is playing their voice.
+ */
+function PeerAudio({ stream }: { stream: MediaStream }) {
+  const ref = useRef<HTMLAudioElement>(null);
+  // The parent re-renders whenever a track arrives or ends, so this key follows the audio tracks.
+  const audioKey = stream
+    .getAudioTracks()
+    .map((track) => track.id)
+    .join(',');
+  const audioOnly = useMemo(
+    () => new MediaStream(stream.getAudioTracks()),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [stream, audioKey]
+  );
+
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    if (el.srcObject !== audioOnly) el.srcObject = audioOnly;
+    const sinkId = getStoredSpeakerId();
+    if (sinkId && 'setSinkId' in el) {
+      (el as any).setSinkId(sinkId).catch(() => {});
+    }
+    return () => {
+      if (el.srcObject === audioOnly) el.srcObject = null;
+    };
+  }, [audioOnly]);
+
+  return <audio ref={ref} autoPlay />;
+}
+
 function PeerTile({
   peer,
   speaking,
@@ -2078,21 +2119,10 @@ function PeerTile({
   sendAnnotation: (screenOwnerId: string, body: AnnotationBody) => void;
   annotateOn: boolean;
 }) {
-  const audioRef = useRef<HTMLAudioElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const tileRef = useRef<HTMLDivElement>(null);
   const [hasVideo, setHasVideo] = useState(false);
   const t = useT(STR);
-
-  useEffect(() => {
-    if (audioRef.current && audioRef.current.srcObject !== peer.stream) {
-      audioRef.current.srcObject = peer.stream;
-    }
-    const sinkId = getStoredSpeakerId();
-    if (sinkId && audioRef.current && 'setSinkId' in audioRef.current) {
-      (audioRef.current as any).setSinkId(sinkId).catch(() => {});
-    }
-  }, [peer.stream]);
 
   useEffect(() => {
     const videoTracks = peer.stream.getVideoTracks();
@@ -2112,7 +2142,6 @@ function PeerTile({
       onDoubleClick={onDoubleClick}
       title={t.dblClickExpand}
     >
-      <audio ref={audioRef} autoPlay />
       {hasVideo ? (
         <>
           <video ref={videoRef} autoPlay playsInline muted />
