@@ -2139,6 +2139,8 @@ const MAX_ROOM_COUNTS = 5000;
 // Install counting (kept apart from the meeting stats above: own storage keys, own write budget, no hold/dirty logic).
 // All install records live in ONE storage value (INST_KEY), so a wake-up reads 2 rows (this + the budget) however many installs
 // there are, and every write is 2 rows (this + the budget). One row per install would cost up to INST_MAX row reads per wake-up.
+// Size: INST_MAX records at the longest id/version/os are about 0.2 MB. That fits SQLite-backed objects (key + value up to 8 MB,
+// Cloudflare limits page); a KV-backed object rejects values over 128 KiB, so moving PresenceDO off SQLite needs this value split up.
 const INST_KEY = 'meta:installs';
 const INST_ROWS = 2; // rows per write: INST_KEY + INST_BUDGET_KEY
 const INST_BUDGET_KEY = 'meta:budget:ping';
