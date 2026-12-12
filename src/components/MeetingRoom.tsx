@@ -100,6 +100,8 @@ const STR = {
     listenOnlyBadge: '듣기 전용',
     mutedBadge: '음소거',
     mySharingScreen: '내 화면 (공유 중)',
+    shareSmall: (n: number) => `인터넷이 느리거나 PC가 바빠 ${n}명에게 화면을 흐리게 보내고 있습니다 (목소리 먼저)`,
+    sharePaused: (n: number) => `인터넷이 막혀 ${n}명에게 화면을 잠시 멈췄습니다 (목소리 먼저)`,
     annotate: '주석',
     annotateOpenTip: '주석 도구 열기',
     annotateCloseTip: '주석 도구 닫기',
@@ -187,6 +189,8 @@ const STR = {
     listenOnlyBadge: 'Listen only',
     mutedBadge: 'Muted',
     mySharingScreen: 'My screen (sharing)',
+    shareSmall: (n: number) => `Slow internet or busy PC: ${n} participant${n === 1 ? ' gets' : 's get'} a blurrier screen (voice first)`,
+    sharePaused: (n: number) => `Internet congested: the screen is paused for ${n} participant${n === 1 ? '' : 's'} (voice first)`,
     annotate: 'Annotate',
     annotateOpenTip: 'Open annotation tools',
     annotateCloseTip: 'Close annotation tools',
@@ -284,6 +288,8 @@ export default function MeetingRoom({
   const [sharing, setSharing] = useState(false);
   const [screenStream, setScreenStream] = useState<MediaStream | null>(null);
   const [shareError, setShareError] = useState<string | null>(null);
+  // Participants who currently get a smaller / paused picture of my screen because the line is slow.
+  const [shareHeld, setShareHeld] = useState({ small: 0, paused: 0 });
   const [showPicker, setShowPicker] = useState(false);
   const [status, setStatus] = useState<Status>('connecting');
   const [errorMsg, setErrorMsg] = useState('');
@@ -537,6 +543,7 @@ export default function MeetingRoom({
                 return next;
               });
             },
+            onScreenHeldBack: ({ small, paused }) => setShareHeld({ small, paused }),
           },
           iceServers
         );
@@ -1542,6 +1549,11 @@ export default function MeetingRoom({
         </div>
       )}
       {shareError && <div className="banner banner-error">{shareError}</div>}
+      {sharing && shareHeld.small + shareHeld.paused > 0 && (
+        <div className="banner banner-info">
+          {shareHeld.paused > 0 ? t.sharePaused(shareHeld.paused) : t.shareSmall(shareHeld.small)}
+        </div>
+      )}
       {recordError && <div className="banner banner-error">{recordError}</div>}
       {annotateHint && <div className="banner banner-info">{t.multiScreenHint}</div>}
       {recordingPeerNames.length > 0 && (

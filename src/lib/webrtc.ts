@@ -1,5 +1,16 @@
 import { SignalingClient, type AnnotationBody } from './signaling';
 import { describeError, sendBugReport } from './bugReporter';
+import { getRecentLogs, type LogEntry } from './consoleBuffer';
+import { ScreenGuard, type ScreenLevel } from './screenGuard';
+import {
+  guessCause,
+  historyLines,
+  readCounters,
+  summarize,
+  toPoint,
+  type LinkCounters,
+  type LinkPoint,
+} from './linkStats';
 import { pickT } from '../i18n';
 
 const STR = {
@@ -73,6 +84,8 @@ type Callbacks = {
   onFileComplete: (info: { id: string; blobUrl: string }) => void;
   onFileFailed: (info: { id: string; reason: string }) => void;
   onRecording: (info: { from: string; active: boolean }) => void;
+  /** My shared screen is being held back for some participants because the line is slow. */
+  onScreenHeldBack?: (info: { small: number; paused: number; total: number }) => void;
 };
 
 type PeerState = {
@@ -92,8 +105,48 @@ type PeerState = {
   outageStartedAt: number | null;
   /** When the pc entered have-local-offer (null = not waiting for an answer). */
   localOfferSince: number | null;
-  /** The 'webrtc-failed' report was already sent for this outage. */
+  /** The 'webrtc-failed' report was already noted for this outage. */
   failureReported: boolean;
+  /** When this connection stopped working (null while it works). */
+  downSince: number | null;
+  /** Health readings of this connection (see pollLinks). */
+  link: LinkWatch;
+  /** My shared screen on this connection (null = not sharing to this peer). */
+  screen: ScreenSend | null;
+};
+
+type LinkWatch = {
+  counters: LinkCounters | null;
+  /** Counters at the previous history point, and the points themselves (oldest first). */
+  historyFrom: LinkCounters | null;
+  history: LinkPoint[];
+  worstLateMs: number;
+  answered: number;
+  askedAtAnswer: number;
+  answeredAt: number;
+  bestRttMs: number | null;
+};
+
+type ScreenSend = {
+  sender: RTCRtpSender;
+  guard: ScreenGuard;
+  /** Data of this share has actually been sent on this connection. */
+  sent: boolean;
+  applied: ScreenLevel;
+  applying: boolean;
+};
+
+/** One connection outage, reported once for all participants it hit. */
+type Outage = {
+  startedAt: number;
+  failed: Set<string>;
+  recovered: Set<string>;
+  /** Left the meeting before the connection came back. */
+  gone: Set<string>;
+  details: Record<string, unknown>;
+  facts: { history: LinkPoint[]; lateMs: number; down: number; sharing: boolean; codec: string | null };
+  logs: LogEntry[];
+  timer: ReturnType<typeof setTimeout>;
 };
 
 type IncomingFile = {
@@ -142,40 +195,85 @@ function restartRetryDelay(attempt: number): number {
 // a second. Three frames a second at full resolution keeps documents sharp and the voice steady.
 const SCREEN_MAX_FPS = 3;
 const SCREEN_MAX_BITRATE = 1_000_000; // bits per second, per participant
+/** What each ScreenGuard level means for the encoder. */
+const SCREEN_LEVELS: Record<ScreenLevel, { active: boolean; scale: number; fps: number; bitrate: number }> = {
+  // While measuring, the browser tests the line up to about twice the rate cap: enough to tell a fast line from a
+  // narrow one, without the burst itself clogging the narrow one.
+  probe: { active: true, scale: 6, fps: SCREEN_MAX_FPS, bitrate: 300_000 },
+  full: { active: true, scale: 1, fps: SCREEN_MAX_FPS, bitrate: SCREEN_MAX_BITRATE },
+  // Half size on a slow line: still readable, and small enough to leave room for the voice.
+  low: { active: true, scale: 2, fps: 2, bitrate: 120_000 },
+  min: { active: true, scale: 2, fps: 1, bitrate: 30_000 },
+  test: { active: true, scale: 2, fps: 2, bitrate: 300_000 },
+  paused: { active: false, scale: 2, fps: 1, bitrate: 30_000 },
+};
+// Link readings: often while sharing (the guard must act within a second), rarely otherwise.
+const POLL_SHARING_MS = 400;
+const POLL_IDLE_MS = 2000;
+const POLL_GIVE_UP_MS = 5000;
+const HISTORY_EVERY_MS = 2000;
+const HISTORY_POINTS = 15;
+const QUIET_MS = 4000;
+// A failure report waits this long for the connections to come back, so it can say whether they did.
+const OUTAGE_REPORT_MS = 30000;
+const OUTAGE_RESEND_MS = 65000; // past the reporter's one-minute throttle
 const SENDER_TUNE_TRIES = 20;
 const SENDER_TUNE_RETRY_MS = 300;
 
 type SendParams = RTCRtpSendParameters & { degradationPreference?: string };
+type ScreenEncoding = RTCRtpEncodingParameters & { scaleResolutionDownBy?: number };
+
+function applyLevel(e: ScreenEncoding, level: ScreenLevel): void {
+  const v = SCREEN_LEVELS[level];
+  e.active = v.active;
+  e.scaleResolutionDownBy = v.scale;
+  e.maxFramerate = v.fps;
+  e.maxBitrate = v.bitrate;
+}
+
+/**
+ * Put AV1 first for a shared screen: for documents it needs about a fifth of the data and much less CPU time
+ * than VP8. Every other codec stays in the list, so a participant without AV1 still gets VP8.
+ */
+function preferAv1(tr: RTCRtpTransceiver): void {
+  try {
+    const all = RTCRtpReceiver.getCapabilities('video')?.codecs ?? [];
+    const av1 = all.filter((c) => /^video\/av1$/i.test(c.mimeType));
+    if (av1.length === 0) return;
+    tr.setCodecPreferences([...av1, ...all.filter((c) => !av1.includes(c))]);
+  } catch (err) {
+    console.warn('[webrtc] AV1 preference not applied', err);
+  }
+}
 type SendEncoding = RTCRtpEncodingParameters & { priority?: string; networkPriority?: string };
 
 /**
  * Apply encoder settings to a sender. Right after addTrack the encodings may not exist yet, so
  * retry briefly; give up quietly if the track has gone (sharing stopped / peer closed).
+ * Returns whether the settings were applied.
  */
-async function tuneSender(sender: RTCRtpSender, edit: (p: SendParams) => void): Promise<void> {
+async function tuneSender(sender: RTCRtpSender, edit: (p: SendParams) => void): Promise<boolean> {
   for (let attempt = 0; attempt < SENDER_TUNE_TRIES; attempt++) {
-    if (!sender.track) return;
+    if (!sender.track) return false;
     try {
       const p = sender.getParameters() as SendParams;
       if (p.encodings && p.encodings.length > 0) {
         edit(p);
         await sender.setParameters(p);
-        return;
+        return true;
       }
     } catch (err) {
       if (attempt === SENDER_TUNE_TRIES - 1) console.warn('[webrtc] sender tuning failed', err);
     }
     await new Promise((r) => setTimeout(r, SENDER_TUNE_RETRY_MS));
   }
+  return false;
 }
 
-function tuneScreenSender(sender: RTCRtpSender): void {
-  void tuneSender(sender, (p) => {
-    for (const e of p.encodings) {
-      e.maxFramerate = SCREEN_MAX_FPS;
-      e.maxBitrate = SCREEN_MAX_BITRATE;
-    }
-    // When short of CPU or bandwidth, send fewer frames rather than blurrier text.
+function tuneScreenSender(sender: RTCRtpSender, level: ScreenLevel): Promise<boolean> {
+  return tuneSender(sender, (p) => {
+    for (const e of p.encodings) applyLevel(e, level);
+    // When short of CPU, send fewer frames rather than blurrier text (the guard alone decides the size).
     p.degradationPreference = 'maintain-resolution';
   });
 }
@@ -189,11 +287,16 @@ function prioritizeVoice(sender: RTCRtpSender): void {
   });
 }
 
+/** History times relative to the moment the connection stopped working (the readings use the page clock). */
+function rebase(history: LinkPoint[], downSince: number): LinkPoint[] {
+  const zero = performance.now() - (Date.now() - downSince);
+  return history.map((p) => ({ ...p, t: p.t - zero }));
+}
+
 export class MeshConnection {
   private states = new Map<string, PeerState>();
   private remoteStreams = new Map<string, MediaStream>();
   private displayNames = new Map<string, string>();
-  private screenSenders = new Map<string, RTCRtpSender>();
   private muteStates = new Map<string, boolean>();
   private currentMuted = false;
   // Active screen-share stream, kept so late-joining peers also receive it.
@@ -201,6 +304,10 @@ export class MeshConnection {
   private dataChannels = new Map<string, RTCDataChannel>();
   private incomingFiles = new Map<string, IncomingFile>();
   private peerActiveFile = new Map<string, string>(); // peerId -> file id currently being received
+  private pollTimer: ReturnType<typeof setTimeout> | null = null;
+  private closed = false;
+  private heldBack = '';
+  private outage: Outage | null = null;
 
   constructor(
     private localStream: MediaStream,
@@ -211,7 +318,12 @@ export class MeshConnection {
     private iceServers: RTCIceServer[] = FALLBACK_ICE_SERVERS
   ) {
     this.bindSignaling();
+    this.schedulePoll();
+    window.addEventListener('pagehide', this.onPageHide);
   }
+
+  /** The app is being closed: a report still waiting for the outcome must go now. */
+  private onPageHide = () => this.sendOutage('left at');
 
   private bindSignaling() {
     // When the signaling socket transparently reconnects (e.g. after an idle
@@ -233,7 +345,11 @@ export class MeshConnection {
     });
 
     this.signaling.on('peers', (msg) => {
-      console.log('[webrtc] received peers list:', msg.peers);
+      console.log('[webrtc] received peers list:', msg.peers.map((p) => p.peerId)); // no names: log lines go into error reports
+      // After a signaling reconnect every connection is rebuilt from this list: whoever is missing has left.
+      for (const id of Array.from(this.outage?.failed ?? [])) {
+        if (!msg.peers.some((p) => p.peerId === id)) this.noteGone(id);
+      }
       for (const p of msg.peers) {
         if (p.peerId !== this.myId && !this.states.has(p.peerId)) {
           this.displayNames.set(p.peerId, p.displayName);
@@ -244,7 +360,7 @@ export class MeshConnection {
     });
 
     this.signaling.on('peer-joined', (msg) => {
-      console.log('[webrtc] peer-joined:', msg.peerId, msg.displayName);
+      console.log('[webrtc] peer-joined:', msg.peerId);
       this.displayNames.set(msg.peerId, msg.displayName);
       this.sendMuteStateTo(msg.peerId);
       // Update peer UI if stream already created (race: offer arrived before peer-joined)
@@ -262,6 +378,7 @@ export class MeshConnection {
     this.signaling.on('peer-left', (msg) => {
       console.log('[webrtc] peer-left:', msg.peerId);
       this.closePeer(msg.peerId);
+      this.noteGone(msg.peerId);
       this.displayNames.delete(msg.peerId);
     });
 
@@ -274,6 +391,7 @@ export class MeshConnection {
         if (!currentIdsSet.has(peerId)) {
           console.log('[webrtc] sync: removing stale peer', peerId);
           this.closePeer(peerId);
+          this.noteGone(peerId);
         }
       }
       // Update display names
@@ -493,6 +611,18 @@ export class MeshConnection {
       outageStartedAt: null,
       localOfferSince: null,
       failureReported: false,
+      downSince: null,
+      link: {
+        counters: null,
+        historyFrom: null,
+        history: [],
+        worstLateMs: 0,
+        answered: 0,
+        askedAtAnswer: 0,
+        answeredAt: performance.now(),
+        bestRttMs: null,
+      },
+      screen: null,
     };
     this.states.set(peerId, state);
     console.log('[webrtc] created pc for', peerId, 'polite:', polite);
@@ -574,9 +704,12 @@ export class MeshConnection {
           st.outageStartedAt = null;
           st.lastAttemptAt = 0;
           st.failureReported = false;
+          st.downSince = null;
+          this.noteRecovered(peerId);
           break;
 
         case 'disconnected':
+          st.downSince ??= Date.now();
           // Often a transient network blip — give it a few seconds to self-heal
           // before forcing an ICE restart.
           if (!st.disconnectTimer) {
@@ -594,9 +727,10 @@ export class MeshConnection {
           // Connection broke — try to recover via ICE restart instead of giving up.
           // Retries can now go on for minutes, so report once per outage, not once
           // per 'failed' transition (the server store is capped).
+          st.downSince ??= Date.now();
           if (!st.failureReported) {
             st.failureReported = true;
-            void this.reportConnectionFailure(peerId, pc);
+            this.noteFailure(peerId, st);
           }
           this.attemptRestart(peerId);
           break;
@@ -653,9 +787,7 @@ export class MeshConnection {
       const screenTrack = this.localScreenStream.getVideoTracks()[0];
       if (screenTrack) {
         try {
-          const sender = pc.addTrack(screenTrack, this.localScreenStream);
-          tuneScreenSender(sender);
-          this.screenSenders.set(peerId, sender);
+          this.addScreen(peerId, state, screenTrack, this.localScreenStream);
           console.log('[webrtc] added in-progress screen track to late joiner', peerId);
         } catch (err) {
           console.error('[webrtc] addTrack screen (late joiner) failed for', peerId, err);
@@ -842,44 +974,227 @@ export class MeshConnection {
     }
   }
 
-  private async reportConnectionFailure(
-    peerId: string,
-    pc: RTCPeerConnection
-  ): Promise<void> {
-    try {
-      const candidates: string[] = [];
-      const stats = await pc.getStats();
-      stats.forEach((report) => {
-        if (
-          report.type === 'local-candidate' ||
-          report.type === 'remote-candidate'
-        ) {
-          const r = report as RTCIceCandidatePairStats & {
-            candidateType?: string;
-          };
-          if (r.candidateType) candidates.push(r.candidateType);
+  /** Send my shared screen to one participant, starting with the tiny measuring picture. */
+  private addScreen(peerId: string, state: PeerState, track: MediaStreamTrack, stream: MediaStream): void {
+    const start: ScreenEncoding = {};
+    applyLevel(start, 'probe');
+    // addTransceiver instead of addTrack, so that the very first picture already has the small size.
+    // It must stay 'sendrecv' (not 'sendonly'): versions up to 1.13.2 send their own screen back over this same
+    // transceiver (addTrack reuses it), and a send-only one would silently drop their picture.
+    const tr = state.pc.addTransceiver(track, { direction: 'sendrecv', streams: [stream], sendEncodings: [start] });
+    preferAv1(tr);
+    void tuneScreenSender(tr.sender, 'probe');
+    state.screen = {
+      sender: tr.sender,
+      guard: new ScreenGuard(performance.now(), state.link.bestRttMs),
+      sent: false,
+      applied: 'probe',
+      applying: false,
+    };
+    this.schedulePoll();
+  }
+
+  /** (Re)start the reading loop; its pace depends on whether a screen is being shared. */
+  private schedulePoll(): void {
+    if (this.closed) return;
+    if (this.pollTimer) clearTimeout(this.pollTimer);
+    const wait = this.localScreenStream ? POLL_SHARING_MS : POLL_IDLE_MS;
+    const due = performance.now() + wait;
+    this.pollTimer = setTimeout(() => {
+      void this.pollLinks(performance.now() - due).finally(() => this.schedulePoll());
+    }, wait);
+  }
+
+  private async pollLinks(lateMs: number): Promise<void> {
+    const all = Promise.all(
+      Array.from(this.states, async ([peerId, state]) => {
+        try {
+          await this.pollLink(peerId, state, lateMs);
+        } catch {
+          // The connection closed meanwhile: nothing to read.
         }
-      });
-      const uniqueCandidates = Array.from(new Set(candidates));
-      const hasRelay = uniqueCandidates.includes('relay');
-      await sendBugReport({
-        type: 'webrtc-failed',
-        severity: 'critical',
-        message: `WebRTC peer connection failed`,
+      })
+    );
+    // One connection whose readings never come must not stop the guard for everyone else.
+    await Promise.race([all, new Promise((r) => setTimeout(r, POLL_GIVE_UP_MS))]);
+    if (!this.closed) this.reportHeldBack();
+  }
+
+  private async pollLink(peerId: string, state: PeerState, lateMs: number): Promise<void> {
+    const c = await readCounters(state.pc, performance.now());
+    if (state.closed) return;
+    const { link, screen } = state;
+    // Zero = no active path right now (while reconnecting), not an answer.
+    if (c.answered !== link.answered && c.answered > 0) {
+      // A new answer — or a new path after a restart: its counters start over, and so must the best round trip.
+      if (c.answered < link.answered) {
+        link.bestRttMs = null;
+        screen?.guard.newPath();
+      }
+      link.answered = c.answered;
+      link.askedAtAnswer = c.asked;
+      link.answeredAt = c.t;
+    }
+    if (c.rttMs !== null && (link.bestRttMs === null || c.rttMs < link.bestRttMs)) link.bestRttMs = c.rttMs;
+    link.worstLateMs = Math.max(link.worstLateMs, lateMs);
+
+    // Keep only readings made while the other side was still answering. Once it goes quiet the browser lowers its
+    // estimate by itself, whatever the reason, and by the time the connection is declared dead such readings would
+    // have pushed out the ones that show the cause.
+    const quietMs = c.t - link.answeredAt;
+    if (quietMs <= QUIET_MS && !state.failureReported && (link.historyFrom === null || c.t - link.historyFrom.t >= HISTORY_EVERY_MS - POLL_SHARING_MS / 2)) {
+      link.history.push(toPoint(link.historyFrom, c, link.worstLateMs, screen?.guard.level ?? '-'));
+      if (link.history.length > HISTORY_POINTS) link.history.shift();
+      link.historyFrom = c;
+      link.worstLateMs = 0;
+    }
+    // Compare with the previous reading only: the counter starts over when an earlier share's stream is gone.
+    if (screen && c.screenBytesOut > (link.counters?.screenBytesOut ?? 0)) screen.sent = true;
+    link.counters = c;
+
+    if (!screen) return;
+    const next = screen.guard.update({
+      t: c.t,
+      connected: state.pc.connectionState === 'connected',
+      rttMs: c.rttMs,
+      answerAgeMs: quietMs,
+      unanswered: c.asked - link.askedAtAnswer >= 3,
+      estKbps: c.estKbps,
+      videoSent: screen.sent,
+    });
+    if (next) {
+      console.log('[webrtc] screen level', peerId, next, 'rtt', c.rttMs, 'est', c.estKbps);
+    }
+    void this.applyScreenLevel(screen);
+  }
+
+  /** Bring the encoder to the level the guard wants; a level changed meanwhile is picked up on the way out. */
+  private async applyScreenLevel(screen: ScreenSend): Promise<void> {
+    if (screen.applying) return;
+    screen.applying = true;
+    try {
+      while (screen.applied !== screen.guard.level && screen.sender.track) {
+        const level = screen.guard.level;
+        if (!(await tuneScreenSender(screen.sender, level))) break; // the next reading tries again
+        screen.applied = level;
+      }
+    } finally {
+      screen.applying = false;
+    }
+  }
+
+  /** Tell the UI when some participants get a smaller or paused picture (the short measuring phase is not shown). */
+  private reportHeldBack(): void {
+    let small = 0;
+    let paused = 0;
+    let total = 0;
+    for (const { screen } of this.states.values()) {
+      if (!screen) continue;
+      total++;
+      const level = screen.guard.level;
+      if (level === 'paused') {
+        // A lost connection is not "my slow line": that participant is shown as reconnecting anyway.
+        if (screen.guard.clogged) paused++;
+      } else if (level === 'probe') {
+        if (screen.sent) return; // keep the last notice until the measurement is in
+      } else if (level !== 'full') small++;
+    }
+    const key = `${small}/${paused}/${total}`;
+    if (key === this.heldBack) return;
+    this.heldBack = key;
+    this.cb.onScreenHeldBack?.({ small, paused, total });
+  }
+
+  /**
+   * Remember a dead connection. The report goes out once per outage — when every lost connection is back, when
+   * OUTAGE_REPORT_MS has passed, or when the meeting is left — so that it can say who was lost and for how long.
+   * Everything measured is taken from readings made BEFORE the failure: by now an ICE restart is already under way
+   * and the live values describe the repair.
+   */
+  private noteFailure(peerId: string, state: PeerState): void {
+    if (!this.outage) {
+      const c = state.link.counters;
+      this.outage = {
+        startedAt: state.downSince ?? Date.now(),
+        failed: new Set(),
+        recovered: new Set(),
+        gone: new Set(),
         details: {
           peerIdHash: peerId.slice(0, 8),
-          peerName: this.displayNames.get(peerId) ?? pickT(STR).defaultParticipant,
-          iceState: pc.iceConnectionState,
-          iceGatheringState: pc.iceGatheringState,
-          signalingState: pc.signalingState,
-          candidateTypes: uniqueCandidates,
-          relayAvailable: hasRelay,
+          iceState: state.pc.iceConnectionState,
+          iceGatheringState: state.pc.iceGatheringState,
+          signalingState: state.pc.signalingState,
+          candidateTypes: c?.candidateTypes ?? [],
           totalPeers: this.states.size,
         },
-      });
-    } catch (err) {
-      console.warn('[webrtc] failure report failed', err);
+        facts: {
+          history: rebase(state.link.history, state.downSince ?? Date.now()),
+          lateMs: state.link.worstLateMs,
+          // Connections that have stopped working, whether or not each has been declared dead yet (a participant
+          // who is just joining does not count).
+          down: Array.from(this.states.values()).filter((s) => s.downSince !== null).length,
+          sharing: this.localScreenStream !== null,
+          codec: c?.codec ?? null,
+        },
+        // Connection messages only: they are what matters here, and no other part of the app can slip a name in.
+        logs: getRecentLogs(50).filter((l) => /^\[(webrtc|signaling|dc)\]/.test(l.msg)),
+        timer: setTimeout(() => this.sendOutage('after'), OUTAGE_REPORT_MS),
+      };
     }
+    this.outage.failed.add(peerId);
+    this.outage.recovered.delete(peerId);
+    this.outage.gone.delete(peerId);
+  }
+
+  private noteRecovered(peerId: string): void {
+    const o = this.outage;
+    if (!o || !o.failed.has(peerId)) return;
+    o.gone.delete(peerId);
+    o.recovered.add(peerId);
+    this.sendOutageIfSettled(o);
+  }
+
+  private noteGone(peerId: string): void {
+    const o = this.outage;
+    if (!o || !o.failed.has(peerId) || o.recovered.has(peerId)) return;
+    o.gone.add(peerId);
+    this.sendOutageIfSettled(o);
+  }
+
+  private sendOutageIfSettled(o: Outage): void {
+    if (o.recovered.size + o.gone.size === o.failed.size) this.sendOutage('in');
+  }
+
+  private sendOutage(when: 'in' | 'after' | 'left at'): void {
+    const o = this.outage;
+    if (!o) return;
+    this.outage = null;
+    clearTimeout(o.timer);
+    const seconds = Math.round((Date.now() - o.startedAt) / 1000);
+    const total = Math.max(Number(o.details.totalPeers) || 0, o.failed.size);
+    const facts = { ...o.facts, down: Math.max(o.facts.down, o.failed.size), total };
+    const extra = historyLines(facts.history, 0).map((msg): LogEntry => ({ level: 'info', ts: o.startedAt, msg }));
+    const gone = o.gone.size > 0 ? `, ${o.gone.size} gone` : '';
+    const report = {
+      id: crypto.randomUUID(),
+      type: 'webrtc-failed' as const,
+      severity: 'critical' as const,
+      message: 'WebRTC peer connection failed',
+      ts: o.startedAt,
+      // The server keeps 20 lines: make room for the readings by dropping the oldest log lines.
+      logs: [...o.logs.slice(-(20 - extra.length)), ...extra],
+      details: {
+        ...o.details,
+        // These three keys already exist in the server's allow-list, so no server change is needed.
+        stage: `${o.recovered.size}/${o.failed.size} recovered${gone} ${when} ${seconds}s`,
+        mode: guessCause(facts),
+        error: summarize(facts, facts.codec),
+      },
+    };
+    void sendBugReport(report).then((ok) => {
+      // The line was probably still down: try once more later.
+      if (!ok) setTimeout(() => void sendBugReport(report), OUTAGE_RESEND_MS);
+    });
   }
 
   /**
@@ -1062,9 +1377,9 @@ export class MeshConnection {
         state.restartKickTimer = null;
       }
       state.pc.close();
+      state.screen = null;
       this.states.delete(peerId);
       this.remoteStreams.delete(peerId);
-      this.screenSenders.delete(peerId);
       this.muteStates.delete(peerId);
       this.dataChannels.delete(peerId);
       const activeFileId = this.peerActiveFile.get(peerId);
@@ -1096,11 +1411,9 @@ export class MeshConnection {
     console.log('[webrtc] startScreenShare across', this.states.size, 'peers');
     for (const [peerId, state] of this.states) {
       // Skip peers that somehow already have a screen sender.
-      if (this.screenSenders.has(peerId)) continue;
+      if (state.screen) continue;
       try {
-        const sender = state.pc.addTrack(videoTrack, stream);
-        tuneScreenSender(sender);
-        this.screenSenders.set(peerId, sender);
+        this.addScreen(peerId, state, videoTrack, stream);
         console.log('[webrtc] added screen track to', peerId);
       } catch (err) {
         console.error('[webrtc] addTrack screen failed for', peerId, err);
@@ -1111,24 +1424,29 @@ export class MeshConnection {
   async stopScreenShare() {
     console.log('[webrtc] stopScreenShare');
     this.localScreenStream = null;
-    for (const [peerId, sender] of this.screenSenders) {
-      const state = this.states.get(peerId);
-      if (!state) continue;
+    for (const [peerId, state] of this.states) {
+      if (!state.screen) continue;
       try {
-        state.pc.removeTrack(sender);
+        state.pc.removeTrack(state.screen.sender);
       } catch {
         // peer already gone
       }
+      state.screen = null;
       this.signaling.send({
         type: 'screen-stop',
         from: this.myId,
         to: peerId,
       });
     }
-    this.screenSenders.clear();
+    this.reportHeldBack();
   }
 
   close() {
+    this.closed = true;
+    window.removeEventListener('pagehide', this.onPageHide);
+    if (this.pollTimer) clearTimeout(this.pollTimer);
+    this.pollTimer = null;
+    this.sendOutage('left at');
     for (const state of this.states.values()) {
       // Retries can now run for minutes: make sure no timer outlives the meeting.
       state.closed = true;
@@ -1140,7 +1458,6 @@ export class MeshConnection {
     }
     this.states.clear();
     this.remoteStreams.clear();
-    this.screenSenders.clear();
     this.displayNames.clear();
     this.muteStates.clear();
     this.dataChannels.clear();

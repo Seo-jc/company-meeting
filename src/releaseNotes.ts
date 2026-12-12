@@ -41,6 +41,28 @@ export function localizeNote(n: ReleaseNote, lang: Lang): LocalReleaseNote {
  */
 export const RELEASE_NOTES: ReleaseNote[] = [
   {
+    version: '1.13.3',
+    date: '2026-12-12',
+    fixed: {
+      ko: [
+        '화면 공유 중 PC가 바쁘거나 인터넷이 느릴 때 목소리와 화면이 오래 멈추던 문제를 줄였습니다',
+      ],
+      en: ['Reduced long voice and screen freezes during screen sharing on a busy PC or a slow internet line'],
+    },
+    changed: {
+      ko: [
+        '화면 공유를 시작하면 처음 1~2초는 흐리게 보이다가 선명해집니다(인터넷 속도를 먼저 잽니다)',
+        '인터넷이 느리거나 PC가 바쁘면 화면을 흐리게 보내거나 잠시 멈추고 목소리를 먼저 보냅니다. 이때 공유하는 사람에게 안내가 나옵니다',
+        '연결이 끊겼을 때 자동으로 보내는 오류 보고에 끊기기 직전의 연결 상태 숫자(속도·지연)가 함께 들어갑니다. 이름과 대화·화면 내용은 들어가지 않습니다',
+      ],
+      en: [
+        'A shared screen looks blurry for the first second or two and then becomes sharp (the internet speed is measured first)',
+        'On a slow line or a busy PC the screen is sent blurrier or paused so voices come first; the presenter sees a notice',
+        'The automatic error report after a lost connection now includes the connection readings (speed, delay) from just before it; no names, conversations or screen content',
+      ],
+    },
+  },
+  {
     version: '1.13.2',
     date: '2026-12-05',
     fixed: {

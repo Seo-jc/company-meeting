@@ -260,6 +260,9 @@ function waitForVideoDimensions(video: HTMLVideoElement): Promise<void> {
   });
 }
 
+/** A picture no wider than this may be a reduced one that becomes sharp later. */
+const SMALL_SOURCE_WIDTH = 1280;
+
 /** A shared screen the compositor can be pointed at. */
 export type CompositorSource = {
   /** The shared-screen video track to render (self or a peer's — same track object). */
@@ -419,9 +422,14 @@ export class AnnotationCompositor {
     // setSource(), never resized (see fitContentRect()).
     const vw = this.video.videoWidth || 1280;
     const vh = this.video.videoHeight || 720;
-    const scale = vw > this.maxWidth ? this.maxWidth / vw : 1;
-    this.canvas.width = Math.max(2, Math.round(vw * scale));
-    this.canvas.height = Math.max(2, Math.round(vh * scale));
+    let scale = vw > this.maxWidth ? this.maxWidth / vw : 1;
+    // A shared screen arrives at a sixth of its size for its first second or two, and at half size on a slow
+    // line (see screenGuard.ts). Do not freeze the whole recording at that size: use a full-size canvas.
+    if (this.video.videoWidth > 0 && vw <= SMALL_SOURCE_WIDTH) scale = Math.max(1, Math.min(1920 / vw, 1080 / vh));
+    // Even sizes only: the H.264 encoder trims an odd size by a pixel and, for an odd width, records wrong colours.
+    const even = (n: number) => Math.max(2, Math.round(n / 2) * 2);
+    this.canvas.width = even(vw * scale);
+    this.canvas.height = even(vh * scale);
 
     this.running = true;
     this.renderFrame();

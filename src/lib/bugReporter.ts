@@ -1,8 +1,9 @@
-import { getRecentLogs, installConsoleBuffer } from './consoleBuffer';
+import { getRecentLogs, installConsoleBuffer, type LogEntry } from './consoleBuffer';
 
 const SIGNALING_HTTP =
   (import.meta as unknown as { env?: { VITE_SIGNALING_URL?: string } }).env
     ?.VITE_SIGNALING_URL?.replace(/^wss:/i, 'https:')
+    ?.replace(/^ws:/i, 'http:') // local test server only (same as adminAuth.ts); production is wss://
     ?.replace(/\/?$/, '') ?? 'https://meet-sig.jcseo.workers.dev';
 
 const REPORT_URL = `${SIGNALING_HTTP}/api/report`;
@@ -40,6 +41,12 @@ export type BugReportInput = {
   feedbackCategory?: FeedbackCategory;
   /** Used when type === 'feedback' or 'manual' */
   submitterName?: string;
+  /** When it happened, if the report is sent later than that. */
+  ts?: number;
+  /** Log lines kept from when it happened (default: the latest lines at sending time). */
+  logs?: LogEntry[];
+  /** Same id on a resend: the server then keeps only one copy. */
+  id?: string;
 };
 
 // Throttle: prevent same error spam. Map of fingerprint → last sent ts.
@@ -149,8 +156,8 @@ export async function sendBugReport(r: BugReportInput): Promise<boolean> {
     const defaultSeverity: ReportSeverity =
       r.type === 'manual' || r.type === 'feedback' ? 'info' : 'critical';
     const payload = {
-      id: crypto.randomUUID(),
-      ts: Date.now(),
+      id: r.id ?? crypto.randomUUID(),
+      ts: r.ts ?? Date.now(),
       type: r.type,
       severity: r.severity ?? defaultSeverity,
       message: r.message.slice(0, 500),
@@ -167,7 +174,7 @@ export async function sendBugReport(r: BugReportInput): Promise<boolean> {
       feedbackCategory: r.feedbackCategory,
       submitterName: r.submitterName,
       // Feedback doesn't need console logs (it's user content, not error).
-      logs: r.type === 'feedback' ? [] : getRecentLogs(20),
+      logs: r.type === 'feedback' ? [] : (r.logs ?? getRecentLogs(20)),
     };
 
     const ctrl = new AbortController();
@@ -177,6 +184,7 @@ export async function sendBugReport(r: BugReportInput): Promise<boolean> {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
+        keepalive: true, // still delivered when the window is closing
         signal: ctrl.signal,
       });
       // Only a delivered report starts the across-restart cooldown.
