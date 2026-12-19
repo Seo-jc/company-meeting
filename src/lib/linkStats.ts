@@ -15,6 +15,9 @@ export type LinkCounters = {
   screenBytesIn: number;
   framesEncoded: number;
   encodeSec: number;
+  /** Voice packets that arrived / went missing on the way here. */
+  voiceIn: number;
+  voiceLost: number;
   codec: string | null;
   candidateTypes: string[];
 };
@@ -47,6 +50,8 @@ export async function readCounters(pc: RTCPeerConnection, t: number): Promise<Li
     screenBytesIn: 0,
     framesEncoded: 0,
     encodeSec: 0,
+    voiceIn: 0,
+    voiceLost: 0,
     codec: null,
     candidateTypes: [],
   };
@@ -77,6 +82,9 @@ export async function readCounters(pc: RTCPeerConnection, t: number): Promise<Li
       }
     } else if (s.type === 'inbound-rtp' && s.kind === 'video') {
       c.screenBytesIn += num(s.bytesReceived);
+    } else if (s.type === 'inbound-rtp' && s.kind === 'audio') {
+      c.voiceIn += num(s.packetsReceived);
+      c.voiceLost += num(s.packetsLost);
     }
   }
   c.candidateTypes = Array.from(types);

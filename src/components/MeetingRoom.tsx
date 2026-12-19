@@ -1,6 +1,7 @@
 import { Fragment, ReactNode, RefObject, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { SignalingClient, type AnnotationBody } from '../lib/signaling';
-import { ChatMessage, MeshConnection, RemotePeer } from '../lib/webrtc';
+import { ChatMessage, MeshConnection, RemotePeer, type HeldBack } from '../lib/webrtc';
+import type { PersonState } from '../lib/lineHealth';
 import { AnnotationHub } from '../lib/annotations';
 import { describeError, sendBugReport } from '../lib/bugReporter';
 import {
@@ -19,6 +20,7 @@ import MinutesLeaveDialog from './MinutesLeaveDialog';
 import Logo from './Logo';
 import AudioSettingsPopover from './AudioSettingsPopover';
 import AnnotationCanvas from './AnnotationCanvas';
+import SignalBars from './SignalBars';
 import { useSpeakingDetection } from '../lib/speakingDetection';
 import { getIceServers } from '../lib/turnCredentials';
 import { useLang, useT } from '../i18n';
@@ -100,8 +102,18 @@ const STR = {
     listenOnlyBadge: '듣기 전용',
     mutedBadge: '음소거',
     mySharingScreen: '내 화면 (공유 중)',
-    shareSmall: (n: number) => `인터넷이 느리거나 PC가 바빠 ${n}명에게 화면을 흐리게 보내고 있습니다 (목소리 먼저)`,
-    sharePaused: (n: number) => `인터넷이 막혀 ${n}명에게 화면을 잠시 멈췄습니다 (목소리 먼저)`,
+    heldNames: (names: string[], more: number) =>
+      names.map(withNim).join(', ') + (more > 0 ? ` 외 ${more}명` : ''),
+    heldWhy: {
+      myPc: (who: string) => `내 PC가 바빠서 ${who}에게`,
+      myLine: (who: string) => `내 인터넷이 느려서 ${who}에게`,
+      theirPc: (who: string) => `${who} 쪽 PC가 바빠서`,
+      theirLine: (who: string) => `${who} 쪽 인터넷이 느려서`,
+      between: (who: string) => `${who}과의 연결이 느려서`,
+    },
+    shareSmall: (why: string) => `${why} 화면을 흐리게 보내고 있습니다 (목소리 먼저)`,
+    sharePaused: (why: string) => `${why} 화면을 잠시 멈췄습니다 (목소리 먼저)`,
+    shareTaken: (name: string) => `${withNim(name)}이 화면을 공유해서 내 화면 공유가 꺼졌습니다`,
     annotate: '주석',
     annotateOpenTip: '주석 도구 열기',
     annotateCloseTip: '주석 도구 닫기',
@@ -189,8 +201,17 @@ const STR = {
     listenOnlyBadge: 'Listen only',
     mutedBadge: 'Muted',
     mySharingScreen: 'My screen (sharing)',
-    shareSmall: (n: number) => `Slow internet or busy PC: ${n} participant${n === 1 ? ' gets' : 's get'} a blurrier screen (voice first)`,
-    sharePaused: (n: number) => `Internet congested: the screen is paused for ${n} participant${n === 1 ? '' : 's'} (voice first)`,
+    heldNames: (names: string[], more: number) => names.join(', ') + (more > 0 ? ` and ${more} more` : ''),
+    heldWhy: {
+      myPc: (who: string) => `Your PC is busy (${who})`,
+      myLine: (who: string) => `Your internet is slow (${who})`,
+      theirPc: (who: string) => `Busy PC: ${who}`,
+      theirLine: (who: string) => `Slow internet: ${who}`,
+      between: (who: string) => `Slow connection with ${who}`,
+    },
+    shareSmall: (why: string) => `${why} — the screen is sent blurrier (voice first)`,
+    sharePaused: (why: string) => `${why} — the screen is paused for a moment (voice first)`,
+    shareTaken: (name: string) => `${name} started sharing, so your screen share was turned off`,
     annotate: 'Annotate',
     annotateOpenTip: 'Open annotation tools',
     annotateCloseTip: 'Close annotation tools',
@@ -232,6 +253,11 @@ type Props = {
 
 type Status = 'connecting' | 'connected' | 'error';
 type ErrorKind = 'permission' | 'no-device' | 'in-use' | 'network' | 'unknown';
+
+/** Some people already write "…님" into their display name. */
+function withNim(name: string): string {
+  return name.endsWith('님') ? name : `${name}님`;
+}
 
 const SELF_ID = '__self__';
 const SCREEN_SELF_ID = '__screen_self__';
@@ -289,7 +315,12 @@ export default function MeetingRoom({
   const [screenStream, setScreenStream] = useState<MediaStream | null>(null);
   const [shareError, setShareError] = useState<string | null>(null);
   // Participants who currently get a smaller / paused picture of my screen because the line is slow.
-  const [shareHeld, setShareHeld] = useState({ small: 0, paused: 0 });
+  const [shareHeld, setShareHeld] = useState<HeldBack>({ small: [], paused: [] });
+  // How everyone's internet and PC are doing (antenna bars beside the names).
+  const [people, setPeople] = useState<Map<string, PersonState>>(new Map());
+  // Who took over the screen share from me (shown for a few seconds).
+  const [shareTakenBy, setShareTakenBy] = useState<string | null>(null);
+  const sharedStreamRef = useRef<MediaStream | null>(null);
   const [showPicker, setShowPicker] = useState(false);
   const [status, setStatus] = useState<Status>('connecting');
   const [errorMsg, setErrorMsg] = useState('');
@@ -413,6 +444,19 @@ export default function MeetingRoom({
   const leavingRef = useRef(false);
 
   const unreadChat = chatOpen ? 0 : messages.length - lastReadChatIndex;
+
+  const stopMyShare = useCallback(
+    (ownId: string) => {
+      const stream = sharedStreamRef.current;
+      sharedStreamRef.current = null;
+      void meshRef.current?.stopScreenShare();
+      stream?.getTracks().forEach((track) => track.stop());
+      setScreenStream(null);
+      setSharing(false);
+      hub.resetOwner(ownId);
+    },
+    [hub]
+  );
 
   useEffect(() => {
     let cancelled = false;
@@ -543,7 +587,12 @@ export default function MeetingRoom({
                 return next;
               });
             },
-            onScreenHeldBack: ({ small, paused }) => setShareHeld({ small, paused }),
+            onScreenHeldBack: setShareHeld,
+            onPeopleState: setPeople,
+            onShareTaken: (byName) => {
+              stopMyShare(generatedId);
+              setShareTakenBy(byName);
+            },
           },
           iceServers
         );
@@ -579,8 +628,19 @@ export default function MeetingRoom({
       meshRef.current?.close();
       signalingRef.current?.close();
       localStreamRef.current?.getTracks().forEach((t) => t.stop());
+      // The new connection (or the lobby) knows nothing of a share that was still on.
+      sharedStreamRef.current?.getTracks().forEach((t) => t.stop());
+      sharedStreamRef.current = null;
+      setScreenStream(null);
+      setSharing(false);
     };
-  }, [roomCode, displayName, retryNonce, listenOnly, hub, minutes]);
+  }, [roomCode, displayName, retryNonce, listenOnly, hub, minutes, stopMyShare]);
+
+  useEffect(() => {
+    if (!shareTakenBy) return;
+    const id = setTimeout(() => setShareTakenBy(null), 8000);
+    return () => clearTimeout(id);
+  }, [shareTakenBy]);
 
   // Speaking detection runs against whatever streams are currently available.
   // MUST be called before any conditional early returns to keep React hook order stable.
@@ -773,15 +833,10 @@ export default function MeetingRoom({
     if (!screenStream) return;
     const videoTrack = screenStream.getVideoTracks()[0];
     if (!videoTrack) return;
-    const onEnded = () => {
-      meshRef.current?.stopScreenShare();
-      setScreenStream(null);
-      setSharing(false);
-      hub.resetOwner(myId);
-    };
+    const onEnded = () => stopMyShare(myId);
     videoTrack.addEventListener('ended', onEnded);
     return () => videoTrack.removeEventListener('ended', onEnded);
-  }, [screenStream, hub, myId]);
+  }, [screenStream, stopMyShare, myId]);
 
   useEffect(() => {
     if (!expandedId) return;
@@ -795,6 +850,35 @@ export default function MeetingRoom({
     }
   }, [expandedId, peers, screenStream]);
 
+  // The screen I had enlarged was replaced by someone else's (only one is shared at a time): keep the shared
+  // screen enlarged instead of leaving an empty tile there.
+  const watchedRef = useRef<{ id: string; lostAt: number | null } | null>(null);
+  useEffect(() => {
+    const isOn = (id: string) =>
+      id === SCREEN_SELF_ID
+        ? !!screenStream
+        : peers.some((p) => p.peerId === id && p.stream.getVideoTracks().length > 0);
+    if (expandedId && isOn(expandedId)) {
+      watchedRef.current = { id: expandedId, lostAt: null };
+      return;
+    }
+    const watched = watchedRef.current;
+    if (!watched) return;
+    // Closed by hand, or something else was enlarged since.
+    if (isOn(watched.id) || (expandedId && expandedId !== watched.id)) {
+      watchedRef.current = null;
+      return;
+    }
+    watched.lostAt ??= Date.now();
+    if (Date.now() - watched.lostAt > 5000) {
+      watchedRef.current = null;
+      return;
+    }
+    const next = peers.find((p) => isOn(p.peerId));
+    if (next) setExpandedId(next.peerId);
+    else if (screenStream) setExpandedId(null);
+  }, [expandedId, peers, screenStream]);
+
   // Mark chat as read when chat panel is open
   useEffect(() => {
     if (chatOpen) {
@@ -803,6 +887,7 @@ export default function MeetingRoom({
   }, [chatOpen, messages.length]);
 
   const toggleExpand = (id: string) => {
+    watchedRef.current = null; // closed by hand: do not open the next shared screen by itself
     setExpandedId((prev) => (prev === id ? null : id));
   };
 
@@ -850,7 +935,10 @@ export default function MeetingRoom({
   const startSharing = async (stream: MediaStream) => {
     // Clear any leftover marks from a previous share under this same peerId.
     hub.resetOwner(myId);
+    sharedStreamRef.current = stream;
+    setShareTakenBy(null);
     await meshRef.current?.startScreenShare(stream);
+    if (sharedStreamRef.current !== stream) return; // someone else took over in the meantime
     setScreenStream(stream);
     setSharing(true);
     setShareError(null);
@@ -887,11 +975,7 @@ export default function MeetingRoom({
 
   const toggleScreenShare = async () => {
     if (sharing) {
-      await meshRef.current?.stopScreenShare();
-      screenStream?.getTracks().forEach((t) => t.stop());
-      setScreenStream(null);
-      setSharing(false);
-      hub.resetOwner(myId);
+      stopMyShare(myId);
       return;
     }
 
@@ -1103,6 +1187,20 @@ export default function MeetingRoom({
     );
   }
 
+  // Why some participants get a blurrier (or no) picture of my screen right now, with their names.
+  const heldNotice = (() => {
+    const ids = shareHeld.paused.length > 0 ? shareHeld.paused : shareHeld.small;
+    if (!sharing || ids.length === 0) return null;
+    const all = (cause: PersonState['cause']) => ids.every((id) => people.get(id)?.cause === cause);
+    const mine = people.get(myId)?.cause;
+    const why =
+      mine === 'pc' ? 'myPc' : mine === 'line' ? 'myLine' : all('pc') ? 'theirPc' : all('line') ? 'theirLine' : 'between';
+    const names = ids.map((id) => peers.find((p) => p.peerId === id)?.displayName ?? '').filter(Boolean);
+    if (names.length === 0) return null;
+    const reason = t.heldWhy[why](t.heldNames(names.slice(0, 3), names.length - 3));
+    return shareHeld.paused.length > 0 ? t.sharePaused(reason) : t.shareSmall(reason);
+  })();
+
   // Self is considered "speaking" only when not muted and not listen-only.
   const selfSpeaking = !muted && !listenOnly && speakers.has(SELF_ID);
 
@@ -1115,6 +1213,7 @@ export default function MeetingRoom({
         muted={muted}
         listenOnly={listenOnly}
         speaking={selfSpeaking}
+        signal={peers.length > 0 ? people.get(myId) : undefined}
         focused={expandedId === SELF_ID}
         onDoubleClick={() => toggleExpand(SELF_ID)}
       />
@@ -1144,6 +1243,7 @@ export default function MeetingRoom({
         <PeerTile
           peer={peer}
           speaking={isSpeaking}
+          signal={people.get(peer.peerId)}
           focused={expandedId === peer.peerId}
           onDoubleClick={() => toggleExpand(peer.peerId)}
           myId={myId}
@@ -1549,9 +1649,14 @@ export default function MeetingRoom({
         </div>
       )}
       {shareError && <div className="banner banner-error">{shareError}</div>}
-      {sharing && shareHeld.small + shareHeld.paused > 0 && (
-        <div className="banner banner-info">
-          {shareHeld.paused > 0 ? t.sharePaused(shareHeld.paused) : t.shareSmall(shareHeld.small)}
+      {heldNotice && (
+        <div className="banner banner-info" role="status">
+          {heldNotice}
+        </div>
+      )}
+      {shareTakenBy && (
+        <div className="banner banner-info" role="status">
+          {t.shareTaken(shareTakenBy)}
         </div>
       )}
       {recordError && <div className="banner banner-error">{recordError}</div>}
@@ -2000,6 +2105,7 @@ function SelfTile({
   muted,
   listenOnly,
   speaking,
+  signal,
   focused,
   onDoubleClick,
 }: {
@@ -2007,6 +2113,7 @@ function SelfTile({
   muted: boolean;
   listenOnly: boolean;
   speaking: boolean;
+  signal?: PersonState;
   focused?: boolean;
   onDoubleClick?: () => void;
 }) {
@@ -2019,12 +2126,15 @@ function SelfTile({
     >
       <div className="tile-avatar">{name.slice(0, 1).toUpperCase()}</div>
       <div className="tile-name">
-        {name} {t.selfSuffix}{' '}
+        <span className="tile-name-text">
+          {name} {t.selfSuffix}
+        </span>
         {listenOnly ? (
           <span className="muted-badge listen-only-badge">{t.listenOnlyBadge}</span>
         ) : (
           muted && <span className="muted-badge">{t.mutedBadge}</span>
         )}
+        <SignalBars state={signal} self />
       </div>
     </div>
   );
@@ -2115,6 +2225,7 @@ function PeerAudio({ stream }: { stream: MediaStream }) {
 function PeerTile({
   peer,
   speaking,
+  signal,
   focused,
   onDoubleClick,
   myId,
@@ -2124,6 +2235,7 @@ function PeerTile({
 }: {
   peer: RemotePeer;
   speaking: boolean;
+  signal?: PersonState;
   focused?: boolean;
   onDoubleClick?: () => void;
   myId: string;
@@ -2172,8 +2284,9 @@ function PeerTile({
         <div className="tile-avatar">{peer.displayName.slice(0, 1).toUpperCase()}</div>
       )}
       <div className="tile-name">
-        {peer.displayName}
+        <span className="tile-name-text">{peer.displayName}</span>
         {peer.muted && <span className="muted-badge">{t.mutedBadge}</span>}
+        <SignalBars state={signal} />
       </div>
     </div>
   );

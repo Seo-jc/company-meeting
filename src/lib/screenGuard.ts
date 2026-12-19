@@ -9,6 +9,8 @@
  *
  *   probe  → tiny picture, one to two seconds, while the line is measured
  *   full   → normal sharing (full resolution)
+ *   calm   → full resolution, but one picture a second: on a narrowish line each picture then gets enough data to be
+ *            readable (three a second arrive smeared, with remains of the previous page showing wrong digits)
  *   low    → half resolution at a small rate: readable, and leaves the line to the voice
  *   min    → the same at the smallest useful rate, for lines that barely carry the voice
  *   test   → half resolution with the rate cap lifted, so the line can be measured again
@@ -16,7 +18,7 @@
  *
  * Pure logic (no timers, no WebRTC objects) so it can be tested on its own.
  */
-export type ScreenLevel = 'probe' | 'full' | 'low' | 'min' | 'test' | 'paused';
+export type ScreenLevel = 'probe' | 'full' | 'calm' | 'low' | 'min' | 'test' | 'paused';
 
 export type LinkSample = {
   /** Monotonic time in ms. */
@@ -41,6 +43,17 @@ const PROBE_MAX_MS = 2500;
 const FAST_KBPS = 450;
 /** Estimates at or above this (kbps) mean full resolution is safe; below it the line is treated as narrow. */
 const FULL_MIN_KBPS = 170;
+/**
+ * Between that and this: full resolution with fewer pictures; back to normal only well above it. Measured with a
+ * scrolling spreadsheet: at 600 kbps three pictures a second smear, at 1,000 they are sharp (and arrive sooner).
+ */
+const CALM_BELOW_KBPS = 600;
+const CALM_LEAVE_KBPS = 750;
+/**
+ * For this long, because the estimate dips now and then on a good line too. Counted in time, not in readings: while
+ * another program covers the window (normal when presenting), readings come only once a second.
+ */
+const CALM_MS = 1600;
 /** Below this there is hardly anything left beside the voice. */
 const LOW_MIN_KBPS = 100;
 /** Round trip this far above the best one seen = data is piling up somewhere on the way. */
@@ -58,34 +71,61 @@ const PAUSE_MIN_MS = 2500;
  */
 const PAUSE_MAX_MS = 20000;
 const REBASE_MAX_MS = 1500;
-/** How long to stay small before measuring again; doubles each time the line proves narrow. */
-const LOW_HOLD_MS = 15000;
+/**
+ * How long to stay small before measuring again. Short at first, because most trouble is a jam of a few seconds;
+ * doubles with every further trouble, because measuring a line that really is narrow costs the voice.
+ */
+const LOW_HOLD_MS = 5000;
 const LOW_HOLD_MAX_MS = 120000;
+/** Every this long at full size without trouble, one earlier trouble is forgiven. */
+const FORGIVE_MS = 20000;
 /** The estimate has clearly recovered: no need to sit out the rest of that time. */
 const EARLY_KBPS = 220;
 const EARLY_MS = 5000;
-/** After this long at full size without trouble, earlier trouble no longer counts. */
-const STABLE_MS = 60000;
+/** During the first troubles (a passing jam is likelier than a narrow line) full resolution comes back even sooner. */
+const QUICK_MS = 2000;
+const QUICK_TROUBLES = 2;
+/**
+ * The line was fast this recently: then a jam has most likely passed as soon as the round trip is normal again. The
+ * browser's estimate however takes 10–20 seconds to climb back, and hardly moves while next to nothing is sent. So
+ * carry on in full resolution at once and do not go by the estimate for a while; the round trip still stops the
+ * picture within a second or two if the line is not free after all.
+ */
+const RECENTLY_FAST_MS = 60000;
+const COMEBACK_MS = 20000;
 
 export class ScreenGuard {
   level: ScreenLevel = 'probe';
   private since: number;
   private sentSince: number | null = null;
   private bestRtt: number | null = null;
-  private lowHoldMs = LOW_HOLD_MS;
+  private troubles = 0;
   private weakCount = 0;
+  private calmFrom: number | null = null;
+  /** The picture was made smaller although the line is fast: a PC that cannot keep up is the likelier cause. */
+  busy = false;
+  private slowed = false;
   /** The last pause came from a backlog (not from a lost connection). */
   clogged = false;
-  private slowedBefore = false;
   private lastEst: number | null = null;
+  private fastAt = -Infinity;
+  /** Best round trip on the path before this one, until this one has proved to be fast as well. */
+  private formerRtt: number | null = null;
+  /** This `calm` follows a passing jam (see RECENTLY_FAST_MS). */
+  private comeback = false;
 
   constructor(now: number, bestRttMs: number | null = null) {
     this.since = now;
     this.bestRtt = bestRttMs;
   }
 
-  /** The connection took a new path: what was measured on the old one says nothing about it. */
+  /**
+   * The connection took a new path: what was measured on the old one says nothing about it. A jam alone can cause that,
+   * though — so if the new path answers as quickly as the old one did, it is most likely the same line (see passing).
+   */
   newPath(): void {
+    // The lower one: in a jam the path may change twice, and what was seen in between is the jam.
+    this.formerRtt = Math.min(this.formerRtt ?? Infinity, this.bestRtt ?? Infinity);
     this.bestRtt = null;
     this.lastEst = null;
   }
@@ -98,6 +138,10 @@ export class ScreenGuard {
     if (s.rttMs !== null && (this.bestRtt === null || s.rttMs < this.bestRtt)) this.bestRtt = s.rttMs;
     const rise = s.rttMs === null || this.bestRtt === null ? 0 : s.rttMs - this.bestRtt;
     const age = s.t - this.since;
+    if (fast(s)) {
+      this.fastAt = s.t;
+      this.formerRtt = null;
+    }
 
     if (this.level === 'paused') {
       // Only an answer that arrived after the pause began says anything about the backlog.
@@ -109,6 +153,7 @@ export class ScreenGuard {
       // After a lost connection the estimate says nothing (it sinks by itself meanwhile), so measure afresh.
       // A line that clogged restarts small.
       if (fast(s) || !this.clogged) return this.go('probe', s.t);
+      if (this.passing(s)) return this.comeBack(s.t);
       return this.go(s.estKbps !== null && s.estKbps >= FULL_MIN_KBPS ? 'low' : 'min', s.t);
     }
 
@@ -120,14 +165,15 @@ export class ScreenGuard {
     const stuck = !roomy && (slow || (s.unanswered && s.answerAgeMs > SILENT_MS));
     if (!s.connected || stuck) {
       this.clogged = stuck;
-      if (stuck) this.longerHold();
+      if (stuck) this.trouble(age);
       return this.go('paused', s.t);
     }
     // The line has room for a small picture, so the delay may just as well come from a busy PC: keep the picture
     // going, but smaller (less data and less work).
     if (slow && this.level !== 'low' && this.level !== 'min') {
-      if (this.slowedBefore) this.longerHold();
-      this.slowedBefore = true;
+      this.trouble(age);
+      this.slowed = true;
+      this.busy = fast(s);
       return this.go('low', s.t);
     }
 
@@ -138,18 +184,22 @@ export class ScreenGuard {
       case 'test':
         return this.judge(s, age);
       case 'full':
-        if (age >= STABLE_MS) {
-          this.lowHoldMs = LOW_HOLD_MS;
-          this.slowedBefore = false;
+      case 'calm':
+        if (!(this.comeback && age < COMEBACK_MS) && this.weak(s, LOW_MIN_KBPS)) {
+          this.trouble(age);
+          return this.go('low', s.t);
         }
-        return this.weak(s, LOW_MIN_KBPS) ? this.go('low', s.t) : null;
+        return this.pace(s);
       case 'low':
       case 'min':
-        if (age >= this.lowHoldMs) return this.go('test', s.t);
-        // Not after a slowdown at full size: there the estimate was fine to begin with.
-        return !this.slowedBefore && age >= EARLY_MS && s.estKbps !== null && s.estKbps >= EARLY_KBPS
-          ? this.go('test', s.t)
-          : null;
+        if (age >= this.holdMs()) return this.go('test', s.t);
+        // Not after a slowdown with a good estimate: there it was fine to begin with.
+        if (this.slowed || s.estKbps === null) return null;
+        if (this.troubles <= QUICK_TROUBLES && age >= QUICK_MS && rise < RTT_OK_RISE_MS && !s.unanswered) {
+          if (this.passing(s)) return this.comeBack(s.t);
+          if (roomy) return this.go('calm', s.t);
+        }
+        return age >= EARLY_MS && s.estKbps >= EARLY_KBPS ? this.go('test', s.t) : null;
     }
   }
 
@@ -159,9 +209,22 @@ export class ScreenGuard {
     // The first estimates after a start are rough, so wait for them to settle: the tiny picture costs next to nothing.
     if (measuredMs < PROBE_MIN_MS || (measuredMs < PROBE_MAX_MS && !this.weak(s, LOW_MIN_KBPS / 2))) return null;
     // No estimate at all (never seen in practice): behave as before this guard existed.
-    if (s.estKbps === null || s.estKbps >= FULL_MIN_KBPS) return this.go('full', s.t);
-    if (this.level === 'test') this.longerHold();
+    if (s.estKbps === null) return this.go('full', s.t);
+    if (s.estKbps >= FULL_MIN_KBPS) return this.go('calm', s.t);
+    this.trouble(0);
     return this.go(s.estKbps < LOW_MIN_KBPS ? 'min' : 'low', s.t);
+  }
+
+  /** Most likely a jam that has passed, on a line that is fast otherwise? */
+  private passing(s: LinkSample): boolean {
+    const sameLine = this.formerRtt === null || (s.rttMs !== null && s.rttMs - this.formerRtt < RTT_OK_RISE_MS);
+    return sameLine && this.troubles <= QUICK_TROUBLES && s.t - this.fastAt < RECENTLY_FAST_MS;
+  }
+
+  private comeBack(t: number): ScreenLevel {
+    this.go('calm', t);
+    this.comeback = true;
+    return this.level;
   }
 
   /** Estimate below the limit twice in a row. */
@@ -170,8 +233,34 @@ export class ScreenGuard {
     return this.weakCount >= 2;
   }
 
-  private longerHold(): void {
-    this.lowHoldMs = Math.min(this.lowHoldMs * 2, LOW_HOLD_MAX_MS);
+  /** Full resolution: three pictures a second, or one on a narrowish line? */
+  private pace(s: LinkSample): ScreenLevel | null {
+    const calm = this.level === 'calm';
+    const change = s.estKbps !== null && (calm ? s.estKbps >= CALM_LEAVE_KBPS : s.estKbps < CALM_BELOW_KBPS);
+    if (!change) this.calmFrom = null;
+    else this.calmFrom ??= s.t;
+    if (this.calmFrom === null || s.t - this.calmFrom < CALM_MS) return null;
+    // The size stays the same, so time spent without trouble keeps counting.
+    const since = this.since;
+    this.go(calm ? 'full' : 'calm', s.t);
+    this.since = since;
+    return this.level;
+  }
+
+  /** The picture has to become smaller. `okMs` = how long it had been at this level. */
+  private trouble(okMs: number): void {
+    this.slowed = false;
+    this.busy = false;
+    // Already small: still the same trouble.
+    if (this.level === 'low' || this.level === 'min') return;
+    // The time during which the estimate was not looked at proves nothing.
+    const proven = this.comeback ? okMs - COMEBACK_MS : okMs;
+    const forgiven = this.level === 'full' || this.level === 'calm' ? Math.max(0, Math.floor(proven / FORGIVE_MS)) : 0;
+    this.troubles = Math.max(0, this.troubles - forgiven) + 1;
+  }
+
+  private holdMs(): number {
+    return Math.min(LOW_HOLD_MS * 2 ** Math.max(0, this.troubles - 1), LOW_HOLD_MAX_MS);
   }
 
   private go(level: ScreenLevel, t: number): ScreenLevel {
@@ -179,6 +268,8 @@ export class ScreenGuard {
     this.since = t;
     this.sentSince = null;
     this.weakCount = 0;
+    this.calmFrom = null;
+    this.comeback = false;
     return level;
   }
 }

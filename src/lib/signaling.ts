@@ -57,6 +57,11 @@ function makeSessionKey(): string {
 
 const KEEPALIVE_INTERVAL_MS = 25000; // ping to keep idle WS alive through NAT/proxy
 const MAX_RECONNECT_DELAY_MS = 10000;
+/** An answer from the server this much later than the best one = my own line is slow; older answers do not count. */
+const OWN_LINE_SLOW_MS = 300;
+/** No answer at all for this much longer than usual = the same. */
+const OWN_LINE_SILENT_MS = 1500;
+const OWN_LINE_FRESH_MS = 8000;
 
 type Handler<T extends SignalingMessage['type']> = (
   msg: Extract<SignalingMessage, { type: T }>
@@ -77,6 +82,10 @@ export class SignalingClient {
   private sessionKey = '';
   private intentionalClose = false;
   private reconnectAttempts = 0;
+  /** When the pings still waiting for their answer were sent; the last two answers; the quickest answer ever. */
+  private pingsOut: number[] = [];
+  private pongs: { at: number; ms: number }[] = [];
+  private bestPingMs: number | null = null;
   private keepaliveTimer: ReturnType<typeof setInterval> | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   // Called after a successful RE-connect (not the first connect) so the mesh
@@ -225,7 +234,12 @@ export class SignalingClient {
           return;
         }
         if (msg.type === 'pong' || msg.type === 'ping') {
-          // keepalive — nothing to do
+          const sentAt = msg.type === 'pong' ? this.pingsOut.shift() : undefined;
+          if (sentAt !== undefined) {
+            const at = performance.now();
+            this.pongs = [...this.pongs.slice(-1), { at, ms: at - sentAt }];
+            this.bestPingMs = Math.min(this.bestPingMs ?? Infinity, at - sentAt);
+          }
           return;
         }
         const watchers = this.listeners.get(msg.type);
@@ -269,15 +283,38 @@ export class SignalingClient {
 
   private startKeepalive() {
     this.stopKeepalive();
-    this.keepaliveTimer = setInterval(() => {
-      if (this.ws?.readyState === WebSocket.OPEN) {
-        try {
-          this.ws.send(JSON.stringify({ type: 'ping' }));
-        } catch {
-          // ignore
-        }
-      }
-    }, KEEPALIVE_INTERVAL_MS);
+    // A new connection may run over another network: what was measured before says nothing about it.
+    this.pingsOut = [];
+    this.pongs = [];
+    this.bestPingMs = null;
+    this.ping();
+    this.keepaliveTimer = setInterval(() => this.ping(), KEEPALIVE_INTERVAL_MS);
+  }
+
+  private ping() {
+    if (this.ws?.readyState !== WebSocket.OPEN) return;
+    try {
+      this.ws.send(JSON.stringify({ type: 'ping' }));
+      this.pingsOut.push(performance.now());
+    } catch {
+      // ignore
+    }
+  }
+
+  /**
+   * Is my own way to the meeting server slow right now? With only two people in a meeting this is what tells whose
+   * internet it is. Call it repeatedly while something is wrong: every call sends one more small ping (never more than
+   * one at a time). Null = not known (yet).
+   */
+  checkOwnLine(): boolean | null {
+    const now = performance.now();
+    const waiting = this.pingsOut.length > 0 ? now - this.pingsOut[0] : 0;
+    if (this.pingsOut.length === 0) this.ping();
+    if (this.bestPingMs === null) return null;
+    if (waiting > this.bestPingMs + OWN_LINE_SILENT_MS) return true;
+    // Two in a row: one late answer may be the server waking up.
+    const fresh = this.pongs.filter((p) => now - p.at < OWN_LINE_FRESH_MS);
+    return fresh.length < 2 ? null : Math.min(fresh[0].ms, fresh[1].ms) > this.bestPingMs + OWN_LINE_SLOW_MS;
   }
 
   private stopKeepalive() {

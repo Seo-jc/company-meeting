@@ -41,6 +41,38 @@ export function localizeNote(n: ReleaseNote, lang: Lang): LocalReleaseNote {
  */
 export const RELEASE_NOTES: ReleaseNote[] = [
   {
+    version: '1.13.4',
+    date: '2026-12-19',
+    added: {
+      ko: [
+        '이름 옆에 안테나 표시가 생겼습니다. 누구의 인터넷이 느린지, 인터넷이 아니라 PC가 바쁜 것인지 볼 수 있습니다(마우스를 올리면 설명이 나옵니다)',
+      ],
+      en: [
+        'Antenna bars beside each name show whose internet is slow, or that a PC is busy instead (hover for an explanation)',
+      ],
+    },
+    changed: {
+      ko: [
+        '화면 공유는 한 번에 한 사람만 합니다. 다른 사람이 공유를 시작하면 먼저 하던 공유는 저절로 꺼집니다(업데이트 전인 사람의 공유는 꺼지지 않을 수 있습니다)',
+        '화면을 흐리게 보내거나 잠시 멈출 때, 누구 쪽 문제인지 이름과 이유를 함께 알려 줍니다',
+        '인터넷이 잠깐 막혔다가 풀리면 공유 화면이 전보다 빨리 선명해집니다',
+      ],
+      en: [
+        'Only one screen is shared at a time: when someone else starts sharing, the earlier share turns off by itself (a share from someone who has not updated yet may stay on)',
+        'When the screen is sent blurrier or paused, the notice now says who is affected and why',
+        'After a short internet jam the shared screen becomes sharp again sooner',
+      ],
+    },
+    fixed: {
+      ko: [
+        '여러 사람이 거의 동시에 화면 공유를 켜고 끌 때 픽미팅 창이 갑자기 꺼질 수 있던 문제를 고쳤습니다',
+      ],
+      en: [
+        'Fixed: the PikMeeting window could close suddenly when several people started and stopped sharing at almost the same moment',
+      ],
+    },
+  },
+  {
     version: '1.13.3',
     date: '2026-12-12',
     fixed: {

@@ -3630,6 +3630,8 @@ input {
   position: absolute;
   bottom: 0.5rem;
   left: 0.5rem;
+  max-width: calc(100% - 1rem);
+  box-sizing: border-box;
   background: rgba(0, 0, 0, 0.6);
   padding: 0.25rem 0.6rem;
   border-radius: 6px;
@@ -3651,6 +3653,70 @@ input {
   background: #1abc9c;
   color: #0f1a18;
   font-weight: 600;
+}
+
+/* A long name gives way; the badges and the antenna bars stay readable. */
+.tile-name-text {
+  min-width: 2rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tile-name .muted-badge {
+  flex: none;
+  white-space: nowrap;
+}
+
+/* Antenna bars beside a name (SignalBars.tsx) */
+.signal {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.signal-bars {
+  display: inline-flex;
+  align-items: flex-end;
+  gap: 2px;
+  height: 13px;
+}
+
+.signal-bars i {
+  width: 3px;
+  border-radius: 1px;
+  background: #5a606c;
+}
+
+.signal-bars i:nth-child(1) { height: 4px; }
+.signal-bars i:nth-child(2) { height: 7px; }
+.signal-bars i:nth-child(3) { height: 10px; }
+.signal-bars i:nth-child(4) { height: 13px; }
+
+.signal-0 i,
+.signal-1 i:nth-child(-n + 3) {
+  background: #2ecc71;
+}
+
+.signal-2 i:nth-child(-n + 2),
+.signal-pc i:nth-child(-n + 2) {
+  background: #f5b942;
+}
+
+.signal-3 i:nth-child(1) {
+  background: #ef6868;
+}
+
+.signal-word {
+  font-size: 0.72rem;
+  font-weight: 700;
+  color: #f5b942;
+  white-space: nowrap;
+}
+
+.signal-3 .signal-word {
+  color: #ff8a8a;
 }
 
 .control-bar {

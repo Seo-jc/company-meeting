@@ -11,6 +11,18 @@ import {
   type LinkCounters,
   type LinkPoint,
 } from './linkStats';
+import {
+  judgePeople,
+  lineLevel,
+  packReport,
+  shortId,
+  ShareTurn,
+  Steady,
+  unpackReport,
+  type LineLevel,
+  type PeerReport,
+  type PersonState,
+} from './lineHealth';
 import { pickT } from '../i18n';
 
 const STR = {
@@ -73,6 +85,9 @@ export type FileStartInfo = {
   mime: string;
 };
 
+/** Who gets a smaller (or no) picture of my screen right now. */
+export type HeldBack = { small: string[]; paused: string[] };
+
 type Callbacks = {
   onPeerUpdate: (peer: RemotePeer) => void;
   onPeerLeft: (peerId: string) => void;
@@ -85,7 +100,11 @@ type Callbacks = {
   onFileFailed: (info: { id: string; reason: string }) => void;
   onRecording: (info: { from: string; active: boolean }) => void;
   /** My shared screen is being held back for some participants because the line is slow. */
-  onScreenHeldBack?: (info: { small: number; paused: number; total: number }) => void;
+  onScreenHeldBack?: (info: HeldBack) => void;
+  /** How everyone's internet and PC are doing, by participant id (mine included). */
+  onPeopleState?: (state: Map<string, PersonState>) => void;
+  /** Someone else started sharing after me: only one screen is shared at a time, so mine has to stop. */
+  onShareTaken?: (byName: string) => void;
 };
 
 type PeerState = {
@@ -113,6 +132,15 @@ type PeerState = {
   link: LinkWatch;
   /** My shared screen on this connection (null = not sharing to this peer). */
   screen: ScreenSend | null;
+  /** A share that was turned off but is still being taken off this connection (see dropScreen). */
+  dropping: Promise<void> | null;
+  /** Where my earlier shares were on this connection: the next one goes to a free one of them (see addScreen). */
+  screenSlots: RTCRtpTransceiver[];
+  /** The small "how am I doing" messages between the two PCs (see sendReports). */
+  reports: RTCDataChannel | null;
+  /** When this connection first worked (null = not yet). */
+  connectedAt: number | null;
+  health: { from: LinkCounters | null; steady: Steady };
 };
 
 type LinkWatch = {
@@ -128,11 +156,14 @@ type LinkWatch = {
 };
 
 type ScreenSend = {
+  transceiver: RTCRtpTransceiver;
   sender: RTCRtpSender;
   guard: ScreenGuard;
   /** Data of this share has actually been sent on this connection. */
   sent: boolean;
-  applied: ScreenLevel;
+  /** Until when this participant counts as "gets a smaller picture because of the line". */
+  narrowUntil: number;
+  applied: ScreenLevel | null;
   applying: boolean;
 };
 
@@ -201,6 +232,7 @@ const SCREEN_LEVELS: Record<ScreenLevel, { active: boolean; scale: number; fps: 
   // narrow one, without the burst itself clogging the narrow one.
   probe: { active: true, scale: 6, fps: SCREEN_MAX_FPS, bitrate: 300_000 },
   full: { active: true, scale: 1, fps: SCREEN_MAX_FPS, bitrate: SCREEN_MAX_BITRATE },
+  calm: { active: true, scale: 1, fps: 1, bitrate: SCREEN_MAX_BITRATE },
   // Half size on a slow line: still readable, and small enough to leave room for the voice.
   low: { active: true, scale: 2, fps: 2, bitrate: 120_000 },
   min: { active: true, scale: 2, fps: 1, bitrate: 30_000 },
@@ -214,6 +246,22 @@ const POLL_GIVE_UP_MS = 5000;
 const HISTORY_EVERY_MS = 2000;
 const HISTORY_POINTS = 15;
 const QUIET_MS = 4000;
+const DROP_CHECK_MS = 50;
+// How everyone is doing: a fresh look every two seconds; told to the others when it changes, otherwise now and then.
+const HEALTH_EVERY_MS = 2000;
+const REPORT_REPEAT_MS = 8000;
+const REPORT_STALE_MS = 30000;
+/** Both ends open this data channel by themselves under the same number; older versions simply do not have it. */
+const REPORT_CHANNEL_ID = 77;
+const NO_ANSWER_MS = 6000;
+const NARROW_MEMORY_MS = 8000;
+/** My PC counts as busy when its timers run this late (a hidden window's timers are up to a second late anyway) … */
+const BUSY_LATE_MS = 500;
+const BUSY_LATE_HIDDEN_MS = 1500;
+/** … or when compressing one picture takes this long. */
+const BUSY_ENCODE_MS = 250;
+/** A screen from a participant on an older version that comes this long after connecting is a newly started one. */
+const OLD_VERSION_NEW_SHARE_MS = 8000;
 // A failure report waits this long for the connections to come back, so it can say whether they did.
 const OUTAGE_REPORT_MS = 30000;
 const OUTAGE_RESEND_MS = 65000; // past the reporter's one-minute throttle
@@ -270,12 +318,14 @@ async function tuneSender(sender: RTCRtpSender, edit: (p: SendParams) => void): 
   return false;
 }
 
+function editForScreen(p: SendParams, level: ScreenLevel): void {
+  for (const e of p.encodings) applyLevel(e, level);
+  // When short of CPU, send fewer frames rather than blurrier text (the guard alone decides the size).
+  p.degradationPreference = 'maintain-resolution';
+}
+
 function tuneScreenSender(sender: RTCRtpSender, level: ScreenLevel): Promise<boolean> {
-  return tuneSender(sender, (p) => {
-    for (const e of p.encodings) applyLevel(e, level);
-    // When short of CPU, send fewer frames rather than blurrier text (the guard alone decides the size).
-    p.degradationPreference = 'maintain-resolution';
-  });
+  return tuneSender(sender, (p) => editForScreen(p, level));
 }
 
 function prioritizeVoice(sender: RTCRtpSender): void {
@@ -307,6 +357,15 @@ export class MeshConnection {
   private pollTimer: ReturnType<typeof setTimeout> | null = null;
   private closed = false;
   private heldBack = '';
+  private turn: ShareTurn;
+  /** The latest report of each participant, by shortened id. */
+  private reports = new Map<string, { at: number; report: PeerReport }>();
+  private healthAt = 0;
+  private healthLateMs = 0;
+  private busyReadings: boolean[] = [];
+  private lastSent = '';
+  private lastSentAt = 0;
+  private peopleKey = '';
   private outage: Outage | null = null;
 
   constructor(
@@ -317,6 +376,7 @@ export class MeshConnection {
     private cb: Callbacks,
     private iceServers: RTCIceServer[] = FALLBACK_ICE_SERVERS
   ) {
+    this.turn = new ShareTurn(this.myId);
     this.bindSignaling();
     this.schedulePoll();
     window.addEventListener('pagehide', this.onPageHide);
@@ -434,6 +494,7 @@ export class MeshConnection {
           sdp: pc.localDescription!,
         });
         console.log('[webrtc] sent answer to', msg.from);
+        this.hideEndedScreens(msg.from, state);
       } catch (err) {
         console.error('[webrtc] offer handling error', err);
       }
@@ -447,6 +508,7 @@ export class MeshConnection {
         console.log('[webrtc] applying answer from', msg.from);
         state.isSettingRemoteAnswerPending = true;
         await state.pc.setRemoteDescription(msg.sdp);
+        this.hideEndedScreens(msg.from, state);
       } catch (err) {
         console.error('[webrtc] answer handling error', err);
       } finally {
@@ -468,6 +530,7 @@ export class MeshConnection {
     this.signaling.on('screen-stop', (msg) => {
       if (msg.to !== this.myId) return;
       console.log('[webrtc] screen-stop from', msg.from);
+      this.turn.gone(msg.from);
       const stream = this.remoteStreams.get(msg.from);
       if (stream) {
         for (const track of stream.getVideoTracks()) {
@@ -623,6 +686,11 @@ export class MeshConnection {
         bestRttMs: null,
       },
       screen: null,
+      dropping: null,
+      screenSlots: [],
+      reports: null,
+      connectedAt: null,
+      health: { from: null, steady: new Steady() },
     };
     this.states.set(peerId, state);
     console.log('[webrtc] created pc for', peerId, 'polite:', polite);
@@ -640,6 +708,7 @@ export class MeshConnection {
     pc.ondatachannel = (e) => {
       this.setupDataChannel(e.channel, peerId);
     };
+    this.openReports(peerId, state);
 
     pc.onicecandidate = (e) => {
       if (e.candidate) {
@@ -662,6 +731,7 @@ export class MeshConnection {
       if (!stream.getTracks().includes(e.track)) {
         stream.addTrack(e.track);
       }
+      if (e.track.kind === 'video') this.oldVersionShares(peerId, state);
 
       e.track.addEventListener('ended', () => {
         console.log('[webrtc] track ended', peerId, e.track.kind);
@@ -700,6 +770,7 @@ export class MeshConnection {
             clearTimeout(st.restartKickTimer);
             st.restartKickTimer = null;
           }
+          st.connectedAt ??= performance.now();
           st.restartAttempts = 0;
           st.outageStartedAt = null;
           st.lastAttemptAt = 0;
@@ -981,17 +1052,115 @@ export class MeshConnection {
     // addTransceiver instead of addTrack, so that the very first picture already has the small size.
     // It must stay 'sendrecv' (not 'sendonly'): versions up to 1.13.2 send their own screen back over this same
     // transceiver (addTrack reuses it), and a send-only one would silently drop their picture.
-    const tr = state.pc.addTransceiver(track, { direction: 'sendrecv', streams: [stream], sendEncodings: [start] });
-    preferAv1(tr);
-    void tuneScreenSender(tr.sender, 'probe');
-    state.screen = {
+    // A later share uses an earlier one again: every new one makes each following offer 5 KB longer, which a slow line
+    // feels after a few changes of presenter. Only once the other side has been told that it is free, though
+    // (currentDirection): otherwise their browser sees no change and never announces the new share there.
+    const reuse = state.screenSlots.find(
+      (x) =>
+        (x.currentDirection === 'recvonly' || x.currentDirection === 'inactive') &&
+        x.sender.track === null &&
+        x.sender.getParameters().encodings.length > 0
+    );
+    const tr = reuse ?? state.pc.addTransceiver(track, { direction: 'sendrecv', streams: [stream], sendEncodings: [start] });
+    const screen: ScreenSend = {
+      transceiver: tr,
       sender: tr.sender,
       guard: new ScreenGuard(performance.now(), state.link.bestRttMs),
       sent: false,
-      applied: 'probe',
+      narrowUntil: 0,
+      // An earlier one still has the settings its last share ended with, "paused" included: nothing is in effect yet.
+      applied: reuse ? null : 'probe',
       applying: false,
     };
+    state.screen = screen;
+    if (reuse) {
+      tr.sender.setStreams(stream);
+      tr.direction = 'sendrecv';
+      void this.attachAgain(peerId, state, screen, track);
+    } else {
+      preferAv1(tr);
+      state.screenSlots.push(tr);
+      void tuneScreenSender(tr.sender, 'probe');
+    }
     this.schedulePoll();
+  }
+
+  /** Put a new share where an earlier one was: the settings go in first, so that its first picture is the tiny one. */
+  private async attachAgain(peerId: string, state: PeerState, screen: ScreenSend, track: MediaStreamTrack): Promise<void> {
+    const { sender } = screen;
+    try {
+      const p = sender.getParameters() as SendParams;
+      editForScreen(p, 'probe');
+      await sender.setParameters(p);
+    } catch (err) {
+      // The next reading sets them (applyScreenLevel).
+      console.warn('[webrtc] screen settings not applied yet for', peerId, err);
+    }
+    if (state.screen !== screen) return; // stopped meanwhile
+    try {
+      await sender.replaceTrack(track);
+    } catch (err) {
+      console.error('[webrtc] screen not attached for', peerId, err);
+    }
+  }
+
+  /**
+   * A negotiation is complete: take pictures that are no longer sent off the screen. "screen-stop" does that at once, but
+   * when a share is stopped right after it started, its picture may be announced only after that message — and an empty
+   * tile would stay.
+   */
+  private hideEndedScreens(peerId: string, state: PeerState): void {
+    const stream = this.remoteStreams.get(peerId);
+    if (!stream || state.closed) return;
+    const ended = state.pc
+      .getTransceivers()
+      .filter((x) => x.currentDirection === 'sendonly' || x.currentDirection === 'inactive')
+      .map((x) => x.receiver.track)
+      .filter((x) => x.kind === 'video' && stream.getTracks().includes(x));
+    if (ended.length === 0) return;
+    ended.forEach((x) => stream.removeTrack(x));
+    this.cb.onPeerUpdate({
+      peerId,
+      displayName: this.displayNames.get(peerId) ?? pickT(STR).defaultParticipant,
+      stream,
+      muted: this.muteStates.get(peerId) ?? false,
+    });
+  }
+
+  /**
+   * Take my shared screen off one connection. The picture stops at once, but the track is removed only after the
+   * negotiation that added it is complete: when two people start sharing at the same moment and one of them removes
+   * the track before that is settled, the browser engine crashes the whole window (a failed check in its
+   * rtp_sender.cc — versions 1.13.3 and earlier have the same problem, it just needs an unlucky moment there).
+   */
+  private async dropScreen(peerId: string, state: PeerState, screen: ScreenSend): Promise<void> {
+    const { pc } = state;
+    // Without the meeting server nobody could be told either; their tile would keep showing the last picture.
+    const settled = () =>
+      screen.transceiver.currentDirection !== null &&
+      pc.signalingState === 'stable' &&
+      !state.makingOffer &&
+      this.signaling.isOpen();
+    if (!settled()) {
+      void screen.sender.replaceTrack(null).catch(() => {});
+      while (!settled()) {
+        if (state.closed) return;
+        await new Promise((r) => setTimeout(r, DROP_CHECK_MS));
+      }
+      if (state.closed) return;
+    }
+    try {
+      pc.removeTrack(screen.sender);
+      // removeTrack does nothing once the track has been replaced by null (above), so say it outright.
+      screen.transceiver.direction = 'recvonly';
+    } catch {
+      // peer already gone
+    }
+    this.signaling.send({
+      type: 'screen-stop',
+      from: this.myId,
+      to: peerId,
+    });
   }
 
   /** (Re)start the reading loop; its pace depends on whether a screen is being shared. */
@@ -1017,7 +1186,140 @@ export class MeshConnection {
     );
     // One connection whose readings never come must not stop the guard for everyone else.
     await Promise.race([all, new Promise((r) => setTimeout(r, POLL_GIVE_UP_MS))]);
-    if (!this.closed) this.reportHeldBack();
+    if (this.closed) return;
+    this.reportHeldBack();
+    this.healthLateMs = Math.max(this.healthLateMs, lateMs);
+    if (performance.now() - this.healthAt >= HEALTH_EVERY_MS - POLL_SHARING_MS / 2) this.checkHealth();
+  }
+
+  // ---- How everyone is doing (see lineHealth.ts) ----
+
+  private openReports(peerId: string, state: PeerState): void {
+    try {
+      // Not retried for long: the next message replaces this one anyway, and nothing may pile up in front of the voice.
+      const dc = state.pc.createDataChannel('state', {
+        negotiated: true,
+        id: REPORT_CHANNEL_ID,
+        ordered: false,
+        maxRetransmits: 2,
+      });
+      state.reports = dc;
+      dc.onopen = () => this.sendReport(dc);
+      dc.onmessage = (e) => {
+        const report = unpackReport(e.data);
+        if (!report || state.closed) return;
+        this.reports.set(shortId(peerId), { at: performance.now(), report });
+        const before = this.turn.mine;
+        if (this.turn.heard(peerId, report.share)) this.shareTaken(peerId);
+        else if (this.turn.mine !== before) this.tellOthers();
+        this.tellPeople();
+      };
+    } catch (err) {
+      console.warn('[webrtc] report channel not available', peerId, err);
+    }
+  }
+
+  private sendReport(dc: RTCDataChannel): void {
+    try {
+      if (dc.readyState === 'open' && dc.bufferedAmount < 2000) dc.send(packReport(this.myReport()));
+    } catch {
+      // The next one will do.
+    }
+  }
+
+  private tellOthers(): void {
+    for (const state of this.states.values()) if (state.reports) this.sendReport(state.reports);
+  }
+
+  private myReport(): PeerReport {
+    const now = performance.now();
+    const links: Record<string, LineLevel> = {};
+    const held: string[] = [];
+    const full: string[] = [];
+    for (const [peerId, { health, screen }] of this.states) {
+      const id = shortId(peerId);
+      if (health.steady.level > 0) links[id] = health.steady.level;
+      if (!screen?.sent) continue;
+      if (now < screen.narrowUntil) held.push(id);
+      else if (screen.guard.level === 'full') full.push(id);
+    }
+    return { share: this.turn.mine, busy: this.busyReadings.filter(Boolean).length >= 2, self: this.ownLine, links, held, full };
+  }
+
+  private ownLine: boolean | null = null;
+
+  /** Every two seconds: look at each connection and at this PC, then tell the others. */
+  private checkHealth(): void {
+    const now = performance.now();
+    const late = this.healthLateMs > (document.hidden ? BUSY_LATE_HIDDEN_MS : BUSY_LATE_MS);
+    let encodeMs = 0;
+    let trouble = false;
+    for (const state of this.states.values()) {
+      const { health, link, screen } = state;
+      const c = link.counters;
+      const was = health.from;
+      health.from = c;
+      if (c && was && state.connectedAt !== null) {
+        const arrived = c.voiceIn - was.voiceIn;
+        const lost = Math.max(0, c.voiceLost - was.voiceLost);
+        const loss = arrived >= 0 && arrived + lost >= 20 ? lost / (arrived + lost) : 0;
+        const answering = state.pc.connectionState === 'connected' && !(now - link.answeredAt > NO_ANSWER_MS && c.asked - link.askedAtAnswer >= 3);
+        if (health.steady.push(lineLevel(c.rttMs, loss, answering)) >= 2) trouble = true;
+        const frames = c.framesEncoded - was.framesEncoded;
+        if (frames > 0) encodeMs = Math.max(encodeMs, ((c.encodeSec - was.encodeSec) / frames) * 1000);
+      }
+      if (!screen) continue;
+      const level = screen.guard.level;
+      const small = level === 'low' || level === 'min' || (level === 'paused' && screen.guard.clogged);
+      if (small && !screen.guard.busy) screen.narrowUntil = now + NARROW_MEMORY_MS;
+      if (now < screen.narrowUntil) trouble = true;
+    }
+    this.busyReadings = [...this.busyReadings, late || encodeMs > BUSY_ENCODE_MS].slice(-3);
+    this.healthAt = now;
+    this.healthLateMs = 0;
+    // With two people only, each side's own way to the server shows whose internet it is — asked only when needed.
+    // The other side may be the one that notices first.
+    const othersTrouble = Array.from(this.reports.values()).some((r) => r.report.held.length > 0 || Object.values(r.report.links).some((l) => l >= 2));
+    this.ownLine = this.states.size === 1 && (trouble || othersTrouble) ? this.signaling.checkOwnLine() : null;
+
+    const text = packReport(this.myReport());
+    if (text !== this.lastSent || now - this.lastSentAt >= REPORT_REPEAT_MS) {
+      this.lastSent = text;
+      this.lastSentAt = now;
+      this.tellOthers();
+    }
+    this.tellPeople();
+  }
+
+  private tellPeople(): void {
+    if (!this.cb.onPeopleState) return;
+    const now = performance.now();
+    const reports = new Map<string, PeerReport>([[shortId(this.myId), this.myReport()]]);
+    for (const peerId of this.states.keys()) {
+      const r = this.reports.get(shortId(peerId));
+      if (r && now - r.at < REPORT_STALE_MS) reports.set(shortId(peerId), r.report);
+    }
+    const everyone = [this.myId, ...this.states.keys()];
+    const judged = judgePeople(everyone.map(shortId), reports);
+    const key = everyone.map((id) => `${shortId(id)}${judged.get(shortId(id))?.level}${judged.get(shortId(id))?.cause}`).join();
+    if (key === this.peopleKey) return;
+    this.peopleKey = key;
+    this.cb.onPeopleState(new Map(everyone.map((id) => [id, judged.get(shortId(id)) ?? { level: 0, cause: 'ok' }])));
+  }
+
+  // ---- One screen at a time ----
+
+  /** Versions up to 1.13.3 send no reports: a screen of theirs that starts during mine is the later one. */
+  private oldVersionShares(peerId: string, state: PeerState): void {
+    if (this.turn.mine === 0 || this.reports.has(shortId(peerId)) || state.connectedAt === null) return;
+    if (performance.now() - state.connectedAt > OLD_VERSION_NEW_SHARE_MS) this.shareTaken(peerId);
+  }
+
+  private shareTaken(byPeerId: string): void {
+    if (this.turn.mine === 0) return;
+    console.log('[webrtc] screen share taken over by', byPeerId);
+    this.turn.stop();
+    this.cb.onShareTaken?.(this.displayNames.get(byPeerId) ?? pickT(STR).defaultParticipant);
   }
 
   private async pollLink(peerId: string, state: PeerState, lateMs: number): Promise<void> {
@@ -1085,24 +1387,22 @@ export class MeshConnection {
 
   /** Tell the UI when some participants get a smaller or paused picture (the short measuring phase is not shown). */
   private reportHeldBack(): void {
-    let small = 0;
-    let paused = 0;
-    let total = 0;
-    for (const { screen } of this.states.values()) {
+    const small: string[] = [];
+    const paused: string[] = [];
+    for (const [peerId, { screen }] of this.states) {
       if (!screen) continue;
-      total++;
       const level = screen.guard.level;
       if (level === 'paused') {
         // A lost connection is not "my slow line": that participant is shown as reconnecting anyway.
-        if (screen.guard.clogged) paused++;
+        if (screen.guard.clogged) paused.push(peerId);
       } else if (level === 'probe') {
         if (screen.sent) return; // keep the last notice until the measurement is in
-      } else if (level !== 'full') small++;
+      } else if (level !== 'full' && level !== 'calm') small.push(peerId);
     }
-    const key = `${small}/${paused}/${total}`;
+    const key = `${small.join()}/${paused.join()}`;
     if (key === this.heldBack) return;
     this.heldBack = key;
-    this.cb.onScreenHeldBack?.({ small, paused, total });
+    this.cb.onScreenHeldBack?.({ small, paused });
   }
 
   /**
@@ -1378,9 +1678,11 @@ export class MeshConnection {
       }
       state.pc.close();
       state.screen = null;
+      this.turn.gone(peerId);
       this.states.delete(peerId);
       this.remoteStreams.delete(peerId);
       this.muteStates.delete(peerId);
+      this.reports.delete(shortId(peerId));
       this.dataChannels.delete(peerId);
       const activeFileId = this.peerActiveFile.get(peerId);
       if (activeFileId) {
@@ -1400,6 +1702,8 @@ export class MeshConnection {
 
     // Remember the active screen stream so peers who join later also get it.
     this.localScreenStream = stream;
+    this.turn.start(Array.from(this.remoteStreams).filter(([, s]) => s.getVideoTracks().length > 0).map(([id]) => id));
+    this.tellOthers();
 
     // When the user stops sharing via the OS, clear our reference too.
     videoTrack.addEventListener('ended', () => {
@@ -1410,35 +1714,40 @@ export class MeshConnection {
 
     console.log('[webrtc] startScreenShare across', this.states.size, 'peers');
     for (const [peerId, state] of this.states) {
-      // Skip peers that somehow already have a screen sender.
-      if (state.screen) continue;
-      try {
-        this.addScreen(peerId, state, videoTrack, stream);
-        console.log('[webrtc] added screen track to', peerId);
-      } catch (err) {
-        console.error('[webrtc] addTrack screen failed for', peerId, err);
-      }
+      // My previous share first has to be off this connection, or its late "screen-stop" would hide the new one.
+      if (state.dropping) {
+        void state.dropping.then(() => {
+          if (this.localScreenStream === stream && !state.closed) this.addScreenTo(peerId, state, videoTrack, stream);
+        });
+      } else this.addScreenTo(peerId, state, videoTrack, stream);
+    }
+  }
+
+  private addScreenTo(peerId: string, state: PeerState, track: MediaStreamTrack, stream: MediaStream): void {
+    // Skip peers that somehow already have a screen sender.
+    if (state.screen) return;
+    try {
+      this.addScreen(peerId, state, track, stream);
+      console.log('[webrtc] added screen track to', peerId);
+    } catch (err) {
+      console.error('[webrtc] addTrack screen failed for', peerId, err);
     }
   }
 
   async stopScreenShare() {
     console.log('[webrtc] stopScreenShare');
+    this.turn.stop();
     this.localScreenStream = null;
     for (const [peerId, state] of this.states) {
       if (!state.screen) continue;
-      try {
-        state.pc.removeTrack(state.screen.sender);
-      } catch {
-        // peer already gone
-      }
-      state.screen = null;
-      this.signaling.send({
-        type: 'screen-stop',
-        from: this.myId,
-        to: peerId,
+      const drop = this.dropScreen(peerId, state, state.screen).finally(() => {
+        if (state.dropping === drop) state.dropping = null;
       });
+      state.dropping = drop;
+      state.screen = null;
     }
     this.reportHeldBack();
+    this.tellOthers();
   }
 
   close() {
@@ -1460,6 +1769,7 @@ export class MeshConnection {
     this.remoteStreams.clear();
     this.displayNames.clear();
     this.muteStates.clear();
+    this.reports.clear();
     this.dataChannels.clear();
     this.incomingFiles.clear();
     this.peerActiveFile.clear();
