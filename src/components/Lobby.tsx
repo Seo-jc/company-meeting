@@ -43,7 +43,6 @@ const STR = {
     recentEmpty1: '참여했던 회의가',
     recentEmpty2: '이곳에 표시됩니다',
     rejoinTip: '클릭해서 다시 참가',
-    enterNameFirst: '이름을 먼저 입력하세요',
     noName: '이름 없음',
     promoteTip: '저장된 회의로 추가',
     saveAria: '저장',
@@ -62,6 +61,9 @@ const STR = {
     unit: '명',
     empty: '비어 있음',
     errNameFirst: '이름을 먼저 입력해주세요',
+    errCodeFirst: '받은 회의 코드를 입력해주세요',
+    errCreateWithCode:
+      '위에 회의 코드를 적으셨습니다. 그 회의에 들어가려면 «참가»를 눌러 주세요. 새 회의를 만들려면 위의 코드를 지워 주세요.',
     errMeetingCode: '회의 코드는 영문 대문자 + 숫자 4~10자입니다',
     errJoinCode: '참가 코드는 영문 대문자 + 숫자 4~10자입니다',
     errSavedName: '회의 이름을 입력해주세요',
@@ -96,7 +98,6 @@ const STR = {
     recentEmpty1: 'Meetings you joined',
     recentEmpty2: 'will appear here',
     rejoinTip: 'Click to rejoin',
-    enterNameFirst: 'Enter your name first',
     noName: 'No name',
     promoteTip: 'Add to saved meetings',
     saveAria: 'Save',
@@ -115,6 +116,9 @@ const STR = {
     unit: '',
     empty: 'Empty',
     errNameFirst: 'Please enter your name first',
+    errCodeFirst: 'Please enter the meeting code you received',
+    errCreateWithCode:
+      'You entered a meeting code above. To go to that meeting, press "Join". To start a new one, clear the code above.',
     errMeetingCode: 'Meeting code must be 4–10 uppercase letters/numbers',
     errJoinCode: 'Join code must be 4–10 uppercase letters/numbers',
     errSavedName: 'Please enter a meeting name',
@@ -133,7 +137,6 @@ const SIGNALING_HTTP_BASE =
 const STATUS_POLL_MS = 8000;
 
 const ROOM_CODE_CHARS = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
-const MIN_CODE_LENGTH = 4;
 const MAX_CODE_LENGTH = 10;
 const DEFAULT_CODE_LENGTH = 6;
 const SAVED_KEY = 'savedMeetings:v1';
@@ -232,9 +235,13 @@ type Props = {
   onJoin: (
     roomCode: string,
     displayName: string,
-    meetingTitle?: string
+    meetingTitle?: string,
+    created?: boolean
   ) => void;
 };
+
+/** A message belongs right beside the box it is about. */
+type LobbyError = { at: 'name' | 'join' | 'create' | 'saved'; text: string };
 
 export default function Lobby({ onJoin }: Props) {
   const [displayName, setDisplayName] = useState('');
@@ -246,7 +253,9 @@ export default function Lobby({ onJoin }: Props) {
   const [showAddForm, setShowAddForm] = useState(false);
   const [newMeetingName, setNewMeetingName] = useState('');
   const [newMeetingCode, setNewMeetingCode] = useState('');
-  const [error, setError] = useState('');
+  const [error, setError] = useState<LobbyError | null>(null);
+  const nameRef = useRef<HTMLInputElement>(null);
+  const joinRef = useRef<HTMLInputElement>(null);
   const [showManual, setShowManual] = useState(false);
   // Admin bug viewer
   const [adminPassword, setAdminPassword] = useState<string | null>(
@@ -398,34 +407,48 @@ export default function Lobby({ onJoin }: Props) {
 
   const requireName = (): boolean => {
     if (!trimmedName) {
-      setError(t.errNameFirst);
+      setError({ at: 'name', text: t.errNameFirst });
+      nameRef.current?.focus();
       return false;
     }
-    setError('');
+    setError(null);
     return true;
   };
 
   const handleCreate = () => {
     if (!requireName()) return;
+    // A received code in the box above and "Create" pressed: they would wait in different rooms.
+    if (trimmedJoinCode && !trimmedCustomCode) {
+      setError({ at: 'create', text: t.errCreateWithCode });
+      return;
+    }
     if (trimmedCustomCode && !isValidCode(trimmedCustomCode)) {
-      setError(t.errMeetingCode);
+      setError({ at: 'create', text: t.errMeetingCode });
       return;
     }
     const code = trimmedCustomCode || generateRoomCode();
     persistName(trimmedName);
     recordRecent('', code);
-    onJoin(code, trimmedName);
+    onJoin(code, trimmedName, undefined, true);
   };
 
   const handleJoin = () => {
     if (!requireName()) return;
     if (!isValidCode(trimmedJoinCode)) {
-      setError(t.errJoinCode);
+      setError({ at: 'join', text: trimmedJoinCode ? t.errJoinCode : t.errCodeFirst });
+      joinRef.current?.focus();
       return;
     }
     persistName(trimmedName);
     recordRecent('', trimmedJoinCode);
     onJoin(trimmedJoinCode, trimmedName);
+  };
+
+  // Enter in the name box: go on with the code that is already there, otherwise to the box for it.
+  const handleNameEnter = () => {
+    if (trimmedJoinCode) handleJoin();
+    else if (trimmedCustomCode) handleCreate();
+    else if (requireName()) joinRef.current?.focus();
   };
 
   const handleQuickJoin = (m: SavedMeeting) => {
@@ -473,15 +496,15 @@ export default function Lobby({ onJoin }: Props) {
     const name = newMeetingName.trim();
     const code = newMeetingCode.trim().toUpperCase();
     if (!name) {
-      setError(t.errSavedName);
+      setError({ at: 'saved', text: t.errSavedName });
       return;
     }
     if (!isValidCode(code)) {
-      setError(t.errSavedCode);
+      setError({ at: 'saved', text: t.errSavedCode });
       return;
     }
     if (savedMeetings.some((m) => m.code === code)) {
-      setError(t.errDupCode);
+      setError({ at: 'saved', text: t.errDupCode });
       return;
     }
     const newList = [...savedMeetings, { id: crypto.randomUUID(), name, code }];
@@ -490,7 +513,7 @@ export default function Lobby({ onJoin }: Props) {
     setNewMeetingName('');
     setNewMeetingCode('');
     setShowAddForm(false);
-    setError('');
+    setError(null);
   };
 
   const handleDelete = (id: string) => {
@@ -503,8 +526,15 @@ export default function Lobby({ onJoin }: Props) {
     setShowAddForm(false);
     setNewMeetingName('');
     setNewMeetingCode('');
-    setError('');
+    setError(null);
   };
+
+  const errorAt = (at: LobbyError['at']) =>
+    error?.at === at ? (
+      <div className="lobby-error" role="alert">
+        {error.text}
+      </div>
+    ) : null;
 
   return (
     <div className="lobby">
@@ -561,89 +591,114 @@ export default function Lobby({ onJoin }: Props) {
       </div>
       <div className="lobby-card">
         <div className="lobby-brand">
-          <Logo size="lg" showWordmark={false} />
+          <Logo size="md" showWordmark={false} />
+          <div>
+            <h1 className="lobby-product-name">PikMeeting</h1>
+            <p className="subtitle">{t.subtitle}</p>
+          </div>
         </div>
-        <h1 className="lobby-product-name">PikMeeting</h1>
-        <p className="subtitle">{t.subtitle}</p>
 
         <div className="field">
           <label htmlFor="name">{t.nameLabel}</label>
           <input
             id="name"
+            ref={nameRef}
             type="text"
             value={displayName}
-            onChange={(e) => setDisplayName(e.target.value)}
+            onChange={(e) => {
+              setDisplayName(e.target.value);
+              setError(null);
+            }}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && !e.nativeEvent.isComposing) handleNameEnter();
+            }}
             placeholder={t.namePlaceholder}
             autoFocus
             maxLength={20}
           />
+          {errorAt('name')}
         </div>
 
-        {error && <div className="lobby-error">{error}</div>}
-
-        <div className="lobby-section">
-          <div className="lobby-section-title">{t.createSection}</div>
+        {/* Joining comes first, and the button that fits what has been typed is the blue one. */}
+        <form
+          className="lobby-section"
+          onSubmit={(e) => {
+            e.preventDefault();
+            handleJoin();
+          }}
+        >
+          <label className="lobby-section-title" htmlFor="join-code">
+            {t.joinSection}
+          </label>
           <input
+            id="join-code"
+            ref={joinRef}
             type="text"
-            value={customCode}
-            onChange={(e) =>
-              setCustomCode(e.target.value.toUpperCase().slice(0, MAX_CODE_LENGTH))
-            }
-            placeholder={t.codePlaceholderCreate}
+            value={joinCode}
+            onChange={(e) => {
+              setJoinCode(e.target.value.toUpperCase().slice(0, MAX_CODE_LENGTH));
+              setError(null);
+            }}
+            placeholder={t.codePlaceholderJoin}
             maxLength={MAX_CODE_LENGTH}
             className="code-input"
           />
-          <button
-            className="btn btn-primary"
-            onClick={handleCreate}
-            disabled={!trimmedName}
-          >
-            {t.create}
+          {errorAt('join')}
+          <button type="submit" className={`btn ${trimmedJoinCode ? 'btn-primary' : ''}`}>
+            {t.join}
           </button>
-        </div>
+        </form>
 
         <div className="divider">
           <span>{t.or}</span>
         </div>
 
-        <div className="lobby-section">
-          <div className="lobby-section-title">{t.joinSection}</div>
+        <form
+          className="lobby-section"
+          onSubmit={(e) => {
+            e.preventDefault();
+            handleCreate();
+          }}
+        >
+          <label className="lobby-section-title" htmlFor="create-code">
+            {t.createSection}
+          </label>
           <input
+            id="create-code"
             type="text"
-            value={joinCode}
-            onChange={(e) =>
-              setJoinCode(e.target.value.toUpperCase().slice(0, MAX_CODE_LENGTH))
-            }
-            placeholder={t.codePlaceholderJoin}
+            value={customCode}
+            onChange={(e) => {
+              setCustomCode(e.target.value.toUpperCase().slice(0, MAX_CODE_LENGTH));
+              setError(null);
+            }}
+            placeholder={t.codePlaceholderCreate}
             maxLength={MAX_CODE_LENGTH}
             className="code-input"
           />
+          {errorAt('create')}
+          <button type="submit" className={`btn ${trimmedJoinCode ? '' : 'btn-primary'}`}>
+            {t.create}
+          </button>
+        </form>
+
+        <div className="lobby-links">
           <button
-            className="btn"
-            onClick={handleJoin}
-            disabled={!trimmedName || trimmedJoinCode.length < MIN_CODE_LENGTH}
+            type="button"
+            className="lobby-manual-btn"
+            onClick={() => setShowManual(true)}
+            title={t.manualTip}
           >
-            {t.join}
+            {t.manual}
+          </button>
+          <button
+            type="button"
+            className="lobby-feedback-btn"
+            onClick={() => setShowFeedback(true)}
+            title={t.feedbackTip}
+          >
+            {t.feedback}
           </button>
         </div>
-
-        <button
-          type="button"
-          className="lobby-manual-btn"
-          onClick={() => setShowManual(true)}
-          title={t.manualTip}
-        >
-          {t.manual}
-        </button>
-
-        <button
-          type="button"
-          className="lobby-feedback-btn"
-          onClick={() => setShowFeedback(true)}
-          title={t.feedbackTip}
-        >
-          {t.feedback}
-        </button>
       </div>
 
       <div className="lobby-right">
@@ -667,8 +722,7 @@ export default function Lobby({ onJoin }: Props) {
                   <button
                     className="saved-join"
                     onClick={() => handleJoinRecent(r)}
-                    disabled={!trimmedName}
-                    title={trimmedName ? t.rejoinTip : t.enterNameFirst}
+                    title={t.rejoinTip}
                   >
                     <div className="saved-info">
                       <div className="saved-name">
@@ -707,7 +761,7 @@ export default function Lobby({ onJoin }: Props) {
               className="saved-add-btn"
               onClick={() => {
                 setShowAddForm(true);
-                setError('');
+                setError(null);
               }}
               title={t.addTip}
             >
@@ -739,6 +793,7 @@ export default function Lobby({ onJoin }: Props) {
                 maxLength={MAX_CODE_LENGTH}
                 className="code-input"
               />
+              {errorAt('saved')}
               <div className="saved-add-actions">
                 <button className="btn btn-primary" onClick={handleAddSaved}>
                   {t.save}
@@ -773,8 +828,7 @@ export default function Lobby({ onJoin }: Props) {
                     <button
                       className="saved-join"
                       onClick={() => handleQuickJoin(m)}
-                      disabled={!trimmedName}
-                      title={trimmedName ? t.joinTip : t.enterNameFirst}
+                      title={t.joinTip}
                     >
                       <span
                         className={`status-dot ${active ? 'active' : ''}`}

@@ -17,6 +17,7 @@ import {
   packReport,
   shortId,
   ShareTurn,
+  Silence,
   Steady,
   unpackReport,
   type LineLevel,
@@ -88,9 +89,27 @@ export type FileStartInfo = {
 /** Who gets a smaller (or no) picture of my screen right now. */
 export type HeldBack = { small: string[]; paused: string[] };
 
+/** What the people in the meeting should know about their connections (names, ready to be shown). */
+export type MeetingLink = {
+  /** I am cut off myself: my internet, or (with nobody else here) the way to the meeting server. */
+  me: 'internet' | 'server' | null;
+  /** Nothing gets through to these people; the connection is being repaired. */
+  cut: string[];
+  /** They were cut, and the server has dropped them meanwhile. They come back by themselves. */
+  dropped: string[];
+  /** They are in the meeting, but the connection with them is not up yet. */
+  connecting: string[];
+  /** Nobody else has been here so far. */
+  alone: boolean;
+};
+
 type Callbacks = {
   onPeerUpdate: (peer: RemotePeer) => void;
   onPeerLeft: (peerId: string) => void;
+  /** Someone turned their screen share off. */
+  onScreenStop?: (peerId: string) => void;
+  /** See MeetingLink. */
+  onMeetingLink?: (link: MeetingLink) => void;
   onSync: (validPeerIds: string[]) => void;
   onChat: (msg: ChatMessage) => void;
   onAnnotation: (msg: { from: string; screenOwnerId: string; body: AnnotationBody }) => void;
@@ -141,6 +160,8 @@ type PeerState = {
   /** When this connection first worked (null = not yet). */
   connectedAt: number | null;
   health: { from: LinkCounters | null; steady: Steady };
+  /** Has this connection gone silent? */
+  silence: Silence;
 };
 
 type LinkWatch = {
@@ -254,6 +275,10 @@ const REPORT_STALE_MS = 30000;
 /** Both ends open this data channel by themselves under the same number; older versions simply do not have it. */
 const REPORT_CHANNEL_ID = 77;
 const NO_ANSWER_MS = 6000;
+/** Connecting usually takes a moment only: say so when it takes longer. */
+const CONNECTING_NOTICE_MS = 2000;
+/** How long to tell that somebody was cut off and dropped by the server. */
+const DROPPED_NOTICE_MS = 60000;
 const NARROW_MEMORY_MS = 8000;
 /** My PC counts as busy when its timers run this late (a hidden window's timers are up to a second late anyway) … */
 const BUSY_LATE_MS = 500;
@@ -367,6 +392,16 @@ export class MeshConnection {
   private lastSentAt = 0;
   private peopleKey = '';
   private outage: Outage | null = null;
+  /** Everyone else in the meeting according to the server, and since when (null = the server has not told yet). */
+  private roster: Map<string, number> | null = null;
+  private metSomeone = false;
+  /** People nothing gets through to, until something arrives from them again (also while the connection is rebuilt). */
+  private cut = new Set<string>();
+  private dropped = new Map<string, { name: string; at: number }>();
+  /** Still in the meeting, but reconnecting to them was given up: not "connecting" any more. */
+  private givenUp = new Set<string>();
+  private cutOff: MeetingLink['me'] = null;
+  private linkKey = '';
 
   constructor(
     private localStream: MediaStream,
@@ -410,6 +445,10 @@ export class MeshConnection {
       for (const id of Array.from(this.outage?.failed ?? [])) {
         if (!msg.peers.some((p) => p.peerId === id)) this.noteGone(id);
       }
+      for (const id of Array.from(this.cut)) {
+        if (!msg.peers.some((p) => p.peerId === id)) this.cut.delete(id);
+      }
+      this.setRoster(msg.peers.map((p) => p.peerId));
       for (const p of msg.peers) {
         if (p.peerId !== this.myId && !this.states.has(p.peerId)) {
           this.displayNames.set(p.peerId, p.displayName);
@@ -417,12 +456,19 @@ export class MeshConnection {
           this.sendMuteStateTo(p.peerId);
         }
       }
+      this.tellLink();
     });
 
     this.signaling.on('peer-joined', (msg) => {
       console.log('[webrtc] peer-joined:', msg.peerId);
       this.displayNames.set(msg.peerId, msg.displayName);
       this.sendMuteStateTo(msg.peerId);
+      this.setRoster([...(this.roster?.keys() ?? []), msg.peerId]);
+      // Back after being cut off: their connection is still being rebuilt.
+      if (this.dropped.delete(msg.peerId)) this.cut.add(msg.peerId);
+      // Or back after starting the app again.
+      for (const [id, d] of this.dropped) if (d.name === msg.displayName) this.dropped.delete(id);
+      this.tellLink();
       // Update peer UI if stream already created (race: offer arrived before peer-joined)
       const stream = this.remoteStreams.get(msg.peerId);
       if (stream) {
@@ -437,6 +483,7 @@ export class MeshConnection {
 
     this.signaling.on('peer-left', (msg) => {
       console.log('[webrtc] peer-left:', msg.peerId);
+      this.leftRoster(msg.peerId);
       this.closePeer(msg.peerId);
       this.noteGone(msg.peerId);
       this.displayNames.delete(msg.peerId);
@@ -446,6 +493,9 @@ export class MeshConnection {
       console.log('[webrtc] sync received:', msg.peers.map((p) => p.peerId));
       const currentIds = msg.peers.map((p) => p.peerId);
       const currentIdsSet = new Set(currentIds);
+      for (const id of Array.from(this.roster?.keys() ?? [])) {
+        if (!currentIdsSet.has(id)) this.leftRoster(id);
+      }
       // Remove peers no longer in server's list
       for (const peerId of Array.from(this.states.keys())) {
         if (!currentIdsSet.has(peerId)) {
@@ -460,6 +510,7 @@ export class MeshConnection {
           this.displayNames.set(p.peerId, p.displayName);
         }
       }
+      this.setRoster(currentIds);
       // Force UI to drop any peer not in server's authoritative list
       this.cb.onSync(currentIds);
     });
@@ -531,6 +582,7 @@ export class MeshConnection {
       if (msg.to !== this.myId) return;
       console.log('[webrtc] screen-stop from', msg.from);
       this.turn.gone(msg.from);
+      this.cb.onScreenStop?.(msg.from);
       const stream = this.remoteStreams.get(msg.from);
       if (stream) {
         for (const track of stream.getVideoTracks()) {
@@ -691,8 +743,10 @@ export class MeshConnection {
       reports: null,
       connectedAt: null,
       health: { from: null, steady: new Steady() },
+      silence: new Silence(),
     };
     this.states.set(peerId, state);
+    this.givenUp.delete(peerId);
     console.log('[webrtc] created pc for', peerId, 'polite:', polite);
 
     // Only the impolite peer creates the data channel; polite peer receives it
@@ -777,6 +831,8 @@ export class MeshConnection {
           st.failureReported = false;
           st.downSince = null;
           this.noteRecovered(peerId);
+          this.cut.delete(peerId);
+          this.tellLink();
           break;
 
         case 'disconnected':
@@ -1167,7 +1223,8 @@ export class MeshConnection {
   private schedulePoll(): void {
     if (this.closed) return;
     if (this.pollTimer) clearTimeout(this.pollTimer);
-    const wait = this.localScreenStream ? POLL_SHARING_MS : POLL_IDLE_MS;
+    const look = this.localScreenStream || this.cut.size > 0 || Array.from(this.states.values()).some((s) => s.silence.quiet);
+    const wait = look ? POLL_SHARING_MS : POLL_IDLE_MS;
     const due = performance.now() + wait;
     this.pollTimer = setTimeout(() => {
       void this.pollLinks(performance.now() - due).finally(() => this.schedulePoll());
@@ -1187,6 +1244,7 @@ export class MeshConnection {
     // One connection whose readings never come must not stop the guard for everyone else.
     await Promise.race([all, new Promise((r) => setTimeout(r, POLL_GIVE_UP_MS))]);
     if (this.closed) return;
+    this.tellLink();
     this.reportHeldBack();
     this.healthLateMs = Math.max(this.healthLateMs, lateMs);
     if (performance.now() - this.healthAt >= HEALTH_EVERY_MS - POLL_SHARING_MS / 2) this.checkHealth();
@@ -1300,11 +1358,78 @@ export class MeshConnection {
       if (r && now - r.at < REPORT_STALE_MS) reports.set(shortId(peerId), r.report);
     }
     const everyone = [this.myId, ...this.states.keys()];
-    const judged = judgePeople(everyone.map(shortId), reports);
+    // Whoever cannot be reached says nothing about the others (or about me).
+    const here = this.cutOff ? [] : everyone.filter((id) => !this.cut.has(id) && (id === this.myId || this.isUp(id)));
+    const judged = judgePeople(here.map(shortId), reports);
+    for (const id of everyone) {
+      if (here.includes(id)) continue;
+      const cut = this.cutOff ? id === this.myId : this.cut.has(id);
+      judged.set(shortId(id), cut ? { level: 3, cause: 'cut' } : { level: 0, cause: 'unknown' });
+    }
     const key = everyone.map((id) => `${shortId(id)}${judged.get(shortId(id))?.level}${judged.get(shortId(id))?.cause}`).join();
     if (key === this.peopleKey) return;
     this.peopleKey = key;
     this.cb.onPeopleState(new Map(everyone.map((id) => [id, judged.get(shortId(id)) ?? { level: 0, cause: 'ok' }])));
+  }
+
+  // ---- Who is connected at all ----
+
+  private isUp(peerId: string): boolean {
+    return this.states.get(peerId)?.connectedAt != null;
+  }
+
+  private setRoster(ids: string[]): void {
+    const before = this.roster;
+    this.roster = new Map(ids.filter((id) => id !== this.myId).map((id) => [id, before?.get(id) ?? performance.now()]));
+    if (this.roster.size > 0) this.metSomeone = true;
+  }
+
+  private leftRoster(peerId: string): void {
+    this.roster?.delete(peerId);
+    // Not told at once: when somebody reconnects, the server reports "left" and "joined" back to back.
+    const name = this.displayNames.get(peerId);
+    if (this.cut.delete(peerId) && name) this.dropped.set(peerId, { name, at: performance.now() });
+  }
+
+  /** Work out who is cut off (me or somebody else) and tell the UI when that has changed. */
+  private tellLink(): void {
+    if (this.closed) return;
+    const now = performance.now();
+    const silent: string[] = [];
+    let since = Infinity;
+    let heard = false;
+    for (const [id, state] of this.states) {
+      if (state.connectedAt === null) continue;
+      if (state.silence.quiet) since = Math.min(since, state.silence.since);
+      else heard = true;
+      if (state.silence.cut(now)) silent.push(id);
+    }
+    // Is it my own internet? Then nothing arrives from anybody, and the meeting server does not answer either.
+    const reachable = heard ? true : this.signaling.reachable(since === Infinity ? 0 : since, since !== Infinity);
+    if (heard || reachable === true) this.cutOff = null;
+    else if (reachable === false) this.cutOff = silent.length > 0 || this.cut.size > 0 ? 'internet' : since === Infinity ? 'server' : this.cutOff;
+    // Not clear yet: the answer is at most three seconds away, better no notice than the wrong one.
+    if (reachable !== null) for (const id of silent) this.cut.add(id);
+    this.tellPeople();
+
+    if (!this.cb.onMeetingLink) return;
+    for (const [id, d] of this.dropped) if (now - d.at > DROPPED_NOTICE_MS) this.dropped.delete(id);
+    const names = (ids: string[]) => ids.map((id) => this.displayNames.get(id) ?? pickT(STR).defaultParticipant);
+    const link: MeetingLink = {
+      me: this.cutOff,
+      cut: names(Array.from(this.cut)),
+      dropped: Array.from(this.dropped.values(), (d) => d.name),
+      connecting: names(
+        Array.from(this.roster ?? [])
+          .filter(([id, at]) => !this.cut.has(id) && !this.givenUp.has(id) && !this.isUp(id) && now - at > CONNECTING_NOTICE_MS)
+          .map(([id]) => id)
+      ),
+      alone: this.roster?.size === 0 && !this.metSomeone,
+    };
+    const key = JSON.stringify(link);
+    if (key === this.linkKey) return;
+    this.linkKey = key;
+    this.cb.onMeetingLink(link);
   }
 
   // ---- One screen at a time ----
@@ -1339,6 +1464,7 @@ export class MeshConnection {
     }
     if (c.rttMs !== null && (link.bestRttMs === null || c.rttMs < link.bestRttMs)) link.bestRttMs = c.rttMs;
     link.worstLateMs = Math.max(link.worstLateMs, lateMs);
+    if (state.connectedAt !== null && state.silence.look([c.bytesIn, c.answered, c.asksIn], c.t, lateMs)) this.cut.delete(peerId);
 
     // Keep only readings made while the other side was still answering. Once it goes quiet the browser lowers its
     // estimate by itself, whatever the reason, and by the time the connection is declared dead such readings would
@@ -1390,7 +1516,7 @@ export class MeshConnection {
     const small: string[] = [];
     const paused: string[] = [];
     for (const [peerId, { screen }] of this.states) {
-      if (!screen) continue;
+      if (!screen || this.cut.has(peerId)) continue;
       const level = screen.guard.level;
       if (level === 'paused') {
         // A lost connection is not "my slow line": that participant is shown as reconnecting anyway.
@@ -1566,6 +1692,8 @@ export class MeshConnection {
         's of failed restarts',
         peerId
       );
+      this.cut.delete(peerId);
+      this.givenUp.add(peerId);
       this.closePeer(peerId);
       return;
     }

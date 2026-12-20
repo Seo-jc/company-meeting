@@ -41,6 +41,38 @@ export function localizeNote(n: ReleaseNote, lang: Lang): LocalReleaseNote {
  */
 export const RELEASE_NOTES: ReleaseNote[] = [
   {
+    version: '1.13.5',
+    date: '2026-12-20',
+    added: {
+      ko: [
+        '누가 화면을 공유하면 그 화면이 저절로 크게 열립니다. "작게 보기"를 누르면 원래대로 돌아가고, 그 공유가 끝날 때까지 작게 있습니다',
+        '인터넷이 끊기면 "인터넷이 끊겼습니다. 다시 연결하는 중입니다"라고 알려 줍니다. 상대가 끊겼을 때는 누구인지 알려 줍니다',
+        '회의에 아직 아무도 없으면 알려 줍니다. 다른 분이 먼저 들어와 있다면 회의 코드가 맞는지 확인해 주세요',
+      ],
+      en: [
+        'When someone shares a screen, it opens large by itself. Press "Make small" to go back; it then stays small until that share ends',
+        'If your internet is cut, the app says "Your internet is disconnected. Reconnecting…". If someone else is cut off, it shows who',
+        'The app tells you when no one else is in the meeting yet. If the others are already in, please check the meeting code',
+      ],
+    },
+    changed: {
+      ko: [
+        '첫 화면에서 "코드로 참가"가 위로 올라왔습니다. 코드를 넣고 엔터를 쳐도 들어갑니다',
+        '회의록의 빈 칸 안내에서 바로 "＋ 안건 추가"를 누를 수 있습니다',
+        '앱을 처음 쓰는 PC에서는 Windows 언어가 한국어면 한국어로, 아니면 영어로 열립니다. 쓰시던 PC의 언어는 바뀌지 않습니다',
+      ],
+      en: [
+        '"Join with a code" is now at the top of the first screen, and you can press Enter after typing the code',
+        'In the minutes, "＋ Add item" can be pressed right inside the empty box',
+        'On a PC that is new to the app, it opens in Korean if Windows is in Korean, otherwise in English. The language on PCs already in use does not change',
+      ],
+    },
+    fixed: {
+      ko: ['회의 서버에 연결하지 못했을 때 나오는 안내가 영어 화면에서도 한국어로만 나오던 문제를 고쳤습니다'],
+      en: ['Fixed: the message shown when the meeting server cannot be reached appeared only in Korean'],
+    },
+  },
+  {
     version: '1.13.4',
     date: '2026-12-19',
     added: {

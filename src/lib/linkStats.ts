@@ -10,6 +10,9 @@ export type LinkCounters = {
   /** Connectivity checks sent / answered on the active path. */
   asked: number;
   answered: number;
+  /** Connectivity checks from the other side, and everything else that arrived from there. */
+  asksIn: number;
+  bytesIn: number;
   estKbps: number | null;
   screenBytesOut: number;
   screenBytesIn: number;
@@ -45,6 +48,8 @@ export async function readCounters(pc: RTCPeerConnection, t: number): Promise<Li
     rttMs: null,
     asked: 0,
     answered: 0,
+    asksIn: 0,
+    bytesIn: 0,
     estKbps: null,
     screenBytesOut: 0,
     screenBytesIn: 0,
@@ -63,6 +68,7 @@ export async function readCounters(pc: RTCPeerConnection, t: number): Promise<Li
     if (s.type === 'transport' && typeof s.selectedCandidatePairId === 'string') {
       selectedId = s.selectedCandidatePairId;
     }
+    if (s.type === 'transport') c.bytesIn += num(s.bytesReceived);
   }
   for (const s of byId.values()) {
     if (s.type === 'local-candidate' || s.type === 'remote-candidate') {
@@ -72,6 +78,7 @@ export async function readCounters(pc: RTCPeerConnection, t: number): Promise<Li
       if (typeof s.availableOutgoingBitrate === 'number') c.estKbps = Math.round(s.availableOutgoingBitrate / 1000);
       c.asked = num(s.requestsSent);
       c.answered = num(s.responsesReceived);
+      c.asksIn = num(s.requestsReceived);
     } else if (s.type === 'outbound-rtp' && s.kind === 'video') {
       c.screenBytesOut += num(s.bytesSent);
       c.framesEncoded += num(s.framesEncoded);

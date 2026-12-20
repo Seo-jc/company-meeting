@@ -54,6 +54,47 @@ export class Steady {
   }
 }
 
+/** Nothing at all for this long, over several looks = cut. A narrow line, or one blocked for a moment, lets something through. */
+const CUT_MS = 6000;
+const CUT_LOOKS = 3;
+/** A look that came this late: the PC itself was stuck (or asleep), which says nothing about the line. */
+const STUCK_MS = 1000;
+
+/** Has a connection gone silent? Fed with counters that grow whenever anything arrives from the other side. */
+export class Silence {
+  private last: number[] | null = null;
+  private heardAt = 0;
+  private looks = 0;
+
+  /** Returns true when something has arrived since the look before. Counters that start over are no arrival. */
+  look(counters: number[], now: number, lateMs = 0): boolean {
+    const heard = this.last === null || counters.some((v, i) => v > this.last![i]);
+    this.last = counters;
+    if (heard) {
+      this.heardAt = now;
+      this.looks = 0;
+    } else {
+      this.looks++;
+      if (lateMs > STUCK_MS) this.heardAt += lateMs;
+    }
+    return heard;
+  }
+
+  /** Nothing new at the last look: worth looking more often. */
+  get quiet(): boolean {
+    return this.looks > 0;
+  }
+
+  /** When something last arrived. */
+  get since(): number {
+    return this.heardAt;
+  }
+
+  cut(now: number): boolean {
+    return this.looks >= CUT_LOOKS && now - this.heardAt >= CUT_MS;
+  }
+}
+
 // ---------------------------------------------------------------- one person
 
 export type LineCause =
@@ -63,7 +104,11 @@ export type LineCause =
   /** This person's PC cannot keep up (not the internet). */
   | 'pc'
   /** The connection is bad, but nothing shows which side. */
-  | 'between';
+  | 'between'
+  /** Nothing gets through to this person any more. */
+  | 'cut'
+  /** Nothing is known about this person right now (not connected yet, or my own internet is cut). */
+  | 'unknown';
 
 export type PersonState = { level: LineLevel; cause: LineCause };
 

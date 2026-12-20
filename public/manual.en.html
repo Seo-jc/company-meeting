@@ -453,13 +453,13 @@
               </div>
               <div class="mock-label">Name ❶</div>
               <div class="mock-input">Seo</div>
-              <div class="mock-label">Create New Meeting ❷</div>
-              <div class="mock-input">Fixed code (leave blank for random)</div>
-              <div class="mock-btn-primary" style="display: block; margin: 0.3rem 0;">Create</div>
-              <div class="mock-divider">or</div>
-              <div class="mock-label">Join with Code ❸</div>
+              <div class="mock-label">Join with a code ❷</div>
               <div class="mock-input">Meeting code</div>
               <div class="mock-btn" style="display: block; margin: 0.3rem 0;">Join</div>
+              <div class="mock-divider">or</div>
+              <div class="mock-label">Create a meeting ❸</div>
+              <div class="mock-input">Fixed code (leave blank for random)</div>
+              <div class="mock-btn-primary" style="display: block; margin: 0.3rem 0;">Create</div>
               <div class="mock-btn-ghost" style="display: block; margin: 0.4rem 0 0;">📖 User Manual ❹</div>
             </div>
           </div>
@@ -500,8 +500,8 @@
       <div class="legend">
         <ol>
           <li><strong>Name field</strong> — The name shown to other participants in the meeting. The last value entered is saved automatically.</li>
-          <li><strong>Create New Meeting</strong> — Choose your own code, or leave it blank to create a meeting with a random code.</li>
-          <li><strong>Join with Code</strong> — Enter a meeting code someone else gave you to join.</li>
+          <li><strong>Join with a code</strong> — Enter a meeting code someone else gave you to join.</li>
+          <li><strong>Create a meeting</strong> — Choose your own code, or leave it blank to create a meeting with a random code.</li>
           <li><strong>User Manual</strong> — Reopens the document you're reading right now.</li>
           <li><strong>Recent Meetings</strong> — Automatically records meeting rooms you've recently entered (up to 10).</li>
           <li><strong>Saved Meetings</strong> — Explicitly saved meetings you use often. A green dot means the room currently has participants in it.</li>
@@ -520,19 +520,20 @@
   <section class="page">
     <h1 class="section-title">4. Creating, Joining &amp; Saving Meetings</h1>
 
+    <h2>Joining with a Code</h2>
+    <ol class="steps">
+      <li>Make sure your name has been entered, then enter the meeting code you received from the host into the "Join with a code" field.</li>
+      <li>Click the <span class="mock-btn" style="font-size: 9pt;">Join</span> button or press <span class="kbd">Enter</span> → you enter the meeting room immediately.</li>
+      <li>If it says "No one else is here yet" although the others are already in the meeting, please check the meeting code.</li>
+    </ol>
+
     <h2>Creating a New Meeting</h2>
     <ol class="steps">
       <li>Make sure your name has been entered.</li>
-      <li>Under "Create New Meeting," enter a code or leave it blank. If left blank, a random 6-character code is generated automatically.</li>
+      <li>Under "Create a meeting," enter a code or leave it blank. If left blank, a random 6-character code is generated automatically.</li>
       <li><strong>Code rules</strong>: uppercase letters + numbers, 4-10 characters (e.g. <span class="kbd">WEEKLY</span>, <span class="kbd">DAILY2</span>, <span class="kbd">ABC123</span>)</li>
       <li>Click the <span class="mock-btn-primary" style="font-size: 9pt;">Create</span> button → you enter the meeting room immediately.</li>
       <li>Share the meeting code with other participants via messenger or email.</li>
-    </ol>
-
-    <h2>Joining with a Code</h2>
-    <ol class="steps">
-      <li>Enter the meeting code you received from the host into the "Join with Code" field.</li>
-      <li>Click the <span class="mock-btn" style="font-size: 9pt;">Join</span> button → you enter the meeting room immediately.</li>
     </ol>
 
     <h2>Recent Meetings vs. Saved Meetings</h2>
@@ -635,14 +636,14 @@
     </div>
 
     <h3>Enlarging a Participant Tile + Side Thumbnails</h3>
-    <p><strong>Double-click</strong> a participant's tile to enlarge it. Double-click again to return it to normal.</p>
-    <p>While enlarged, <strong>the remaining participant tiles line up vertically along the right side</strong> of the screen so they don't cover the main view.</p>
+    <p>When someone else shares a screen, it opens <strong>large by itself</strong>. Press <strong>Make small</strong> to go back; it then stays small until that share ends. Press <strong>Enlarge</strong> to make it large again. <strong>Double-clicking</strong> a participant's tile also enlarges it or makes it small.</p>
+    <p>While enlarged, <strong>the remaining participant tiles line up along the right side</strong>. When chat or the minutes take up the room, they line up below instead.</p>
 
     <h3>Zooming the Shared Screen</h3>
     <p>Once a shared screen or video is enlarged, you can zoom further using these methods:</p>
     <ul>
       <li><strong>Scroll the mouse wheel up/down</strong> — Smooth zoom in/out</li>
-      <li><strong>Bottom-right controls</strong> — <span class="kbd">−</span> zoom out, <span class="kbd">100%</span> original size, <span class="kbd">+</span> zoom in</li>
+      <li><strong>Bottom-right controls</strong> — <span class="kbd">−</span> zoom out, <span class="kbd">100%</span> original size, <span class="kbd">+</span> zoom in, <span class="kbd">Make small</span> back to the normal tile</li>
       <li><strong>Drag the mouse while zoomed in</strong> — Pan to move the visible area</li>
       <li>Zoom up to 5x. Useful for taking a close look at part of a die-casting drawing or report.</li>
     </ul>
@@ -1014,7 +1015,7 @@
           <li><strong>Live sharing</strong> — You see "○○ is editing …" while someone types. Several people can write at once; it all merges.</li>
           <li><strong>Meeting info</strong> — Enter the purpose. Date and start time (Korean time) are automatic; the end time is set when you save. <strong>Location</strong> is automatic ("웹 미팅" = "web meeting") and editable, as is the author.</li>
           <li><strong>Attendees</strong> — People who joined are <strong>filled in automatically</strong>; add department and title. Use <strong>＋ With</strong> for people sharing a PC, <strong>＋ Add guest</strong> for people who didn't join.</li>
-          <li><strong>Agenda</strong> — Click <strong>＋ Add item</strong> and enter the number (①②…), title and owner department. Press <span class="kbd">Enter</span> in the title to add the next item.</li>
+          <li><strong>Agenda</strong> — Click <strong>＋ Add item</strong> (also inside the empty Notes box) and enter the number (①②…), title and owner department. Press <span class="kbd">Enter</span> in the title to add the next item.</li>
           <li><strong>Notes</strong> — Each agenda item gets its own white box (title automatic). <strong>One Enter = one Excel line.</strong></li>
           <li><strong>Save as Excel</strong> — Explained on the next page.</li>
         </ol>
@@ -1231,6 +1232,7 @@
       <li><strong>Slow / Unstable</strong> — that person's internet is slow. Try a wired connection or move closer to the Wi-Fi router.</li>
       <li><strong>PC busy</strong> — the computer is slow, not the internet. Try closing programs you are not using.</li>
       <li><strong>Slow link</strong> — the connection between two people is slow, and it is not possible to tell whose side it is.</li>
+      <li><strong>Disconnected</strong> — the connection to that person is cut and is being set up again. Gray bars mean it cannot be checked right now.</li>
     </ul>
 
     <h3>My screen share turned off by itself</h3>
@@ -1245,6 +1247,7 @@
 
     <h3>The meeting connection keeps dropping</h3>
     <ul>
+      <li>If it says "Your internet is disconnected", please check the Wi-Fi or the network cable. The app reconnects by itself when the internet is back.</li>
       <li>A wired connection is more stable than wireless.</li>
       <li>A VPN or company firewall policy may be blocking WebRTC traffic.</li>
       <li>The more participants there are (6 or more), the more internet bandwidth you'll need.</li>

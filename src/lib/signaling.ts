@@ -62,6 +62,21 @@ const OWN_LINE_SLOW_MS = 300;
 /** No answer at all for this much longer than usual = the same. */
 const OWN_LINE_SILENT_MS = 1500;
 const OWN_LINE_FRESH_MS = 8000;
+/**
+ * The server has been silent (or the socket closed) for this long = it cannot be reached. Shorter when the connections
+ * to the others are silent as well; on its own it must not mistake a short block for a lost server.
+ */
+const SERVER_SILENT_MS = 3000;
+const SERVER_ALONE_SILENT_MS = 6000;
+const ASK_AGAIN_MS = 1000;
+
+/** The very first connection to the meeting server did not work out. */
+export class ServerUnreachable extends Error {
+  constructor(why: 'timeout' | 'error') {
+    super(`signaling server unreachable (${why})`);
+    this.name = 'ServerUnreachable';
+  }
+}
 
 type Handler<T extends SignalingMessage['type']> = (
   msg: Extract<SignalingMessage, { type: T }>
@@ -86,6 +101,8 @@ export class SignalingClient {
   private pingsOut: number[] = [];
   private pongs: { at: number; ms: number }[] = [];
   private bestPingMs: number | null = null;
+  /** Since when the socket has been closed (null = open). */
+  private downAt: number | null = null;
   private keepaliveTimer: ReturnType<typeof setInterval> | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   // Called after a successful RE-connect (not the first connect) so the mesh
@@ -178,12 +195,13 @@ export class SignalingClient {
         } catch {
           // ignore
         }
-        reject(new Error('시그널링 서버 연결 시간 초과'));
+        reject(new ServerUnreachable('timeout'));
       }, 10000);
 
       ws.onopen = () => {
         clearTimeout(timer);
         this.reconnectAttempts = 0;
+        this.downAt = null;
         this.send({ type: 'hello', peerId: this.peerId, displayName: this.displayName, sessionKey: this.sessionKey });
         window.addEventListener('beforeunload', this.unloadHandler);
         window.addEventListener('pagehide', this.unloadHandler);
@@ -206,7 +224,7 @@ export class SignalingClient {
         clearTimeout(timer);
         // For the very first connect, surface the error. For reconnects,
         // onclose will schedule another attempt.
-        if (!isReconnect) reject(new Error('시그널링 서버 연결 실패'));
+        if (!isReconnect) reject(new ServerUnreachable('error'));
       };
 
       ws.onclose = () => {
@@ -215,6 +233,7 @@ export class SignalingClient {
         // a new one; reconnecting on that close would open yet another socket,
         // retire the current one, and chain into a reconnect storm.
         if (ws !== this.ws) return;
+        this.downAt ??= performance.now();
         this.stopKeepalive();
         this.notifyOpen(false);
         if (!this.intentionalClose) {
@@ -315,6 +334,19 @@ export class SignalingClient {
     // Two in a row: one late answer may be the server waking up.
     const fresh = this.pongs.filter((p) => now - p.at < OWN_LINE_FRESH_MS);
     return fresh.length < 2 ? null : Math.min(fresh[0].ms, fresh[1].ms) > this.bestPingMs + OWN_LINE_SLOW_MS;
+  }
+
+  /**
+   * Does the meeting server answer? Only answers after `since` count. Null while that is not clear yet. With `ask` it
+   * is asked right now (one small ping at a time) — for moments when something is wrong, not for all the time.
+   */
+  reachable(since: number, ask: boolean): boolean | null {
+    const now = performance.now();
+    const silentMs = ask ? SERVER_SILENT_MS : SERVER_ALONE_SILENT_MS;
+    if (!this.isOpen()) return this.downAt !== null && now - this.downAt >= silentMs ? false : null;
+    if (ask && this.pingsOut.length === 0 && !this.pongs.some((p) => now - p.at < ASK_AGAIN_MS)) this.ping();
+    if (this.pingsOut.length > 0 && now - this.pingsOut[0] >= silentMs) return false;
+    return this.pongs.some((p) => p.at > since) ? true : null;
   }
 
   private stopKeepalive() {

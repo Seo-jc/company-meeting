@@ -453,13 +453,13 @@
               </div>
               <div class="mock-label">이름 ❶</div>
               <div class="mock-input">서정천</div>
-              <div class="mock-label">새 회의 만들기 ❷</div>
-              <div class="mock-input">고정 코드 (비워두면 랜덤)</div>
-              <div class="mock-btn-primary" style="display: block; margin: 0.3rem 0;">만들기</div>
-              <div class="mock-divider">또는</div>
-              <div class="mock-label">코드로 참가 ❸</div>
+              <div class="mock-label">코드로 참가 ❷</div>
               <div class="mock-input">회의 코드</div>
               <div class="mock-btn" style="display: block; margin: 0.3rem 0;">참가</div>
+              <div class="mock-divider">또는</div>
+              <div class="mock-label">새 회의 만들기 ❸</div>
+              <div class="mock-input">고정 코드 (비워두면 랜덤)</div>
+              <div class="mock-btn-primary" style="display: block; margin: 0.3rem 0;">만들기</div>
               <div class="mock-btn-ghost" style="display: block; margin: 0.4rem 0 0;">📖 사용자 메뉴얼 ❹</div>
             </div>
           </div>
@@ -500,8 +500,8 @@
       <div class="legend">
         <ol>
           <li><strong>이름 입력</strong> — 회의에서 다른 참가자에게 표시될 이름. 마지막 입력값 자동 저장.</li>
-          <li><strong>새 회의 만들기</strong> — 코드를 직접 정하거나 비워두면 랜덤 코드로 회의 생성.</li>
           <li><strong>코드로 참가</strong> — 다른 사람이 알려준 회의 코드를 입력해서 입장.</li>
+          <li><strong>새 회의 만들기</strong> — 코드를 직접 정하거나 비워두면 랜덤 코드로 회의 생성.</li>
           <li><strong>사용자 메뉴얼</strong> — 지금 보고 계신 이 문서를 다시 봅니다.</li>
           <li><strong>최근 회의</strong> — 최근에 들어간 회의방 자동 기록 (최대 10개).</li>
           <li><strong>저장된 회의</strong> — 자주 쓰는 회의를 명시적으로 저장. 녹색 점은 현재 참가자가 있다는 뜻.</li>
@@ -520,6 +520,13 @@
   <section class="page">
     <h1 class="section-title">4. 회의 만들기 · 참가 · 저장</h1>
 
+    <h2>코드로 참가</h2>
+    <ol class="steps">
+      <li>이름이 입력되어 있는지 확인하고, 주최자에게 받은 회의 코드를 "코드로 참가" 칸에 입력합니다.</li>
+      <li><span class="mock-btn" style="font-size: 9pt;">참가</span> 버튼을 누르거나 <span class="kbd">Enter</span>를 칩니다 → 즉시 회의방 입장.</li>
+      <li>"아직 아무도 없습니다"가 나오는데 다른 분이 먼저 들어와 있다면, 회의 코드가 맞는지 확인해 주세요.</li>
+    </ol>
+
     <h2>새 회의 만들기</h2>
     <ol class="steps">
       <li>이름이 입력되어 있는지 확인합니다.</li>
@@ -527,12 +534,6 @@
       <li><strong>코드 규칙</strong>: 영문 대문자 + 숫자, 4~10자 (예: <span class="kbd">WEEKLY</span>, <span class="kbd">DAILY2</span>, <span class="kbd">ABC123</span>)</li>
       <li><span class="mock-btn-primary" style="font-size: 9pt;">만들기</span> 버튼 클릭 → 즉시 회의방 입장.</li>
       <li>회의 코드를 다른 참가자에게 메신저/이메일로 공유합니다.</li>
-    </ol>
-
-    <h2>코드로 참가</h2>
-    <ol class="steps">
-      <li>주최자에게 받은 회의 코드를 "코드로 참가" 칸에 입력합니다.</li>
-      <li><span class="mock-btn" style="font-size: 9pt;">참가</span> 버튼 클릭 → 즉시 회의방 입장.</li>
     </ol>
 
     <h2>최근 회의 · 저장된 회의 차이</h2>
@@ -635,14 +636,14 @@
     </div>
 
     <h3>참가자 화면 확대 + 우측 썸네일</h3>
-    <p>참가자 타일을 <strong>더블클릭</strong>하면 확대됩니다. 다시 더블클릭하면 원래대로.</p>
-    <p>확대 상태에서는 <strong>나머지 참가자 타일이 화면 우측에 세로로 정렬</strong>되어 메인 영역을 가리지 않습니다.</p>
+    <p>다른 사람이 화면을 공유하면 <strong>저절로 크게</strong> 열립니다. <strong>작게 보기</strong>를 누르면 원래대로 돌아가고, 그 공유가 끝날 때까지 작게 있습니다. 다시 키우려면 <strong>크게 보기</strong>를 누릅니다. 참가자 타일을 <strong>더블클릭</strong>해도 커지고 작아집니다.</p>
+    <p>확대 상태에서는 <strong>나머지 참가자 타일이 화면 우측에 세로로 정렬</strong>됩니다. 채팅이나 회의록을 열어 자리가 좁으면 아래쪽에 가로로 놓입니다.</p>
 
     <h3>공유 화면 확대/축소 (줌)</h3>
     <p>공유 화면이나 비디오를 확대했을 때 다음 방법으로 추가 줌 가능합니다:</p>
     <ul>
       <li><strong>마우스 휠 위/아래</strong> — 부드러운 확대/축소</li>
-      <li><strong>우측 하단 컨트롤</strong> — <span class="kbd">−</span> 축소, <span class="kbd">100%</span> 원본, <span class="kbd">+</span> 확대</li>
+      <li><strong>우측 하단 컨트롤</strong> — <span class="kbd">−</span> 축소, <span class="kbd">100%</span> 원본, <span class="kbd">+</span> 확대, <span class="kbd">작게 보기</span> 원래 칸으로</li>
       <li><strong>확대된 상태에서 마우스 드래그</strong> — 보이는 영역 이동 (팬)</li>
       <li>최대 5배 확대까지 가능. 다이캐스팅 도면이나 보고서 일부분 집중 확인할 때 유용.</li>
     </ul>
@@ -1015,7 +1016,7 @@
           <li><strong>실시간 공유</strong> — 누가 쓰고 있으면 "○○님이 … 입력 중"이 보입니다. 여러 명이 동시에 써도 서로 덮어쓰지 않고 합쳐집니다.</li>
           <li><strong>회의 정보</strong> — 회의목적을 적습니다. 날짜·시작 시각(한국시간)은 자동으로 들어가고, 끝 시각은 저장할 때 자동입니다. <strong>회의장소</strong>는 "웹 미팅"으로 자동 입력되며 고칠 수 있습니다. 작성자도 자동(내 이름)이고 고칠 수 있습니다.</li>
           <li><strong>참석자</strong> — 회의에 들어온 사람은 <strong>자동으로 입력</strong>됩니다. 소속·직급만 적으세요. 한 PC에 여럿이 앉았으면 <strong>＋ 같이</strong>, 접속하지 않은 사람은 <strong>＋ 동석자 추가</strong>로 적습니다.</li>
-          <li><strong>회의 안건</strong> — <strong>＋ 안건 추가</strong>를 눌러 번호(①②…)·안건 제목·주관부서를 적습니다. 제목 칸에서 <span class="kbd">Enter</span>를 치면 다음 안건 줄이 생깁니다.</li>
+          <li><strong>회의 안건</strong> — <strong>＋ 안건 추가</strong>(빈 회의 내용 칸에도 있음)를 눌러 번호(①②…)·안건 제목·주관부서를 적습니다. 제목 칸에서 <span class="kbd">Enter</span>를 치면 다음 안건 줄이 생깁니다.</li>
           <li><strong>회의 내용</strong> — 안건마다 흰 종이 한 칸이 생깁니다(제목은 자동). <strong>엔터 한 번이 엑셀 한 줄</strong>입니다.</li>
           <li><strong>엑셀로 저장</strong> — 다음 쪽에서 설명합니다.</li>
         </ol>
@@ -1232,6 +1233,7 @@
       <li><strong>느림·불안정</strong> — 그 사람의 인터넷이 느린 상태입니다. 유선 인터넷을 쓰거나 공유기 가까이로 옮겨 보세요.</li>
       <li><strong>PC 바쁨</strong> — 인터넷이 아니라 컴퓨터가 느려진 상태입니다. 안 쓰는 프로그램을 닫아 보세요.</li>
       <li><strong>연결 느림</strong> — 두 사람 사이가 느린데, 누구 쪽인지는 알 수 없는 상태입니다.</li>
+      <li><strong>끊김</strong> — 그 사람과 연결이 끊겨 다시 연결하는 중입니다. 회색 막대는 지금 알 수 없다는 뜻입니다.</li>
     </ul>
 
     <h3>내 화면 공유가 저절로 꺼졌습니다</h3>
@@ -1246,6 +1248,7 @@
 
     <h3>회의 연결이 자주 끊깁니다</h3>
     <ul>
+      <li>"인터넷이 끊겼습니다"가 나오면 와이파이나 랜선을 확인해 주세요. 인터넷이 돌아오면 저절로 다시 연결됩니다.</li>
       <li>유선 인터넷이 무선보다 안정적입니다.</li>
       <li>VPN이나 회사 방화벽 정책이 WebRTC 통신을 막을 수 있습니다.</li>
       <li>참가자가 많을수록 (6명 이상) 본인의 인터넷 대역폭이 더 필요합니다.</li>

@@ -715,7 +715,7 @@ export default function MinutesPanel({ session, onClose }: Props) {
         </div>
 
         <div className="mm-bottom">
-          <MinutesWritingArea session={session} agenda={v.agenda} remote={remote} />
+          <MinutesWritingArea session={session} agenda={v.agenda} remote={remote} onAddAgenda={addAgenda} />
         </div>
       </div>
 

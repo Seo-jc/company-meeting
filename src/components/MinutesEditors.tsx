@@ -60,9 +60,8 @@ const STR = {
       '누르면 글 커서 위치에 들어갑니다 (닫기: Esc) · 엑셀·인쇄에서 깨지지 않는 글자만 모았습니다 · 글자색은 엑셀에도 같은 색으로 나옵니다',
     symInsertAria: (ch: string) => `${ch} 넣기`,
     emptyA: '회의 내용은 안건마다 적습니다.',
-    emptyB: '위에서 ',
-    emptyBold: '＋ 안건 추가',
-    emptyC: '를 누르면 이곳에 적을 칸이 생깁니다.',
+    emptyAdd: '＋ 안건 추가',
+    emptyC: '단추를 누르면 이곳에 적을 칸이 생깁니다.',
     emptyD: '안건이 따로 없으면 «회의 내용» 처럼 한 줄만 적어 주세요.',
     noTitle: '(안건 제목을 입력하세요)',
     editorPh: '이 안건의 회의 내용을 적습니다',
@@ -95,9 +94,8 @@ const STR = {
       'Click to insert at the cursor (close: Esc) · only characters that do not break in Excel or print · text colors appear the same in Excel',
     symInsertAria: (ch: string) => `Insert ${ch}`,
     emptyA: 'Notes are written per agenda item.',
-    emptyB: 'Press ',
-    emptyBold: '＋ Add item',
-    emptyC: ' above and a writing box appears here.',
+    emptyAdd: '＋ Add item',
+    emptyC: 'Press it and a writing box appears here.',
     emptyD: 'With no agenda, add one item such as "Notes" and write there.',
     noTitle: '(enter an agenda title)',
     editorPh: 'Write the notes for this agenda item',
@@ -216,9 +214,10 @@ type WritingAreaProps = {
   session: MinutesSession;
   agenda: AgendaItem[];
   remote: MinutesRemoteActivity | null;
+  onAddAgenda: () => void;
 };
 
-export default function MinutesWritingArea({ session, agenda, remote }: WritingAreaProps) {
+export default function MinutesWritingArea({ session, agenda, remote, onAddAgenda }: WritingAreaProps) {
   const t = useT(STR);
   const activeRef = useRef<Editor | null>(null);
   const registry = useRef<Map<string, Editor>>(new Map());
@@ -438,9 +437,9 @@ export default function MinutesWritingArea({ session, agenda, remote }: WritingA
         {noAgenda ? (
           <div className="mm-blocks-empty">
             {t.emptyA}
-            <br />
-            {t.emptyB}
-            <b>{t.emptyBold}</b>
+            <button type="button" className="mm-mini-btn push mm-empty-add" onClick={onAddAgenda}>
+              {t.emptyAdd}
+            </button>
             {t.emptyC}
             <br />
             {t.emptyD}

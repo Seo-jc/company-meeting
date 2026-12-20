@@ -19,6 +19,8 @@ type Screen =
       roomCode: string;
       displayName: string;
       meetingTitle?: string;
+      /** This person started the meeting (and did not come in with somebody else's code). */
+      created: boolean;
     };
 
 export default function App() {
@@ -48,9 +50,9 @@ export default function App() {
       {screen.name === 'lobby' ? (
         <>
           <Lobby
-            onJoin={(roomCode, displayName, meetingTitle) => {
+            onJoin={(roomCode, displayName, meetingTitle, created = false) => {
               setLeftMinutes(null);
-              setScreen({ name: 'meeting', roomCode, displayName, meetingTitle });
+              setScreen({ name: 'meeting', roomCode, displayName, meetingTitle, created });
             }}
           />
           {leftMinutes && <MinutesLeftNotice info={leftMinutes} onClose={closeLeftMinutes} />}
@@ -60,6 +62,7 @@ export default function App() {
           roomCode={screen.roomCode}
           displayName={screen.displayName}
           meetingTitle={screen.meetingTitle}
+          created={screen.created}
           onLeave={(saved) => {
             setLeftMinutes(saved ?? null);
             setScreen({ name: 'lobby' });

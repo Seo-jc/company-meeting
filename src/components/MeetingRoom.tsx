@@ -1,6 +1,7 @@
 import { Fragment, ReactNode, RefObject, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { SignalingClient, type AnnotationBody } from '../lib/signaling';
-import { ChatMessage, MeshConnection, RemotePeer, type HeldBack } from '../lib/webrtc';
+import { ServerUnreachable, SignalingClient, type AnnotationBody } from '../lib/signaling';
+import { ChatMessage, MeshConnection, RemotePeer, type HeldBack, type MeetingLink } from '../lib/webrtc';
+import { ShareFocus, type Room } from '../lib/shareFocus';
 import type { PersonState } from '../lib/lineHealth';
 import { AnnotationHub } from '../lib/annotations';
 import { describeError, sendBugReport } from '../lib/bugReporter';
@@ -53,6 +54,16 @@ const STR = {
     errMicInUse:
       '마이크가 다른 프로그램에서 사용 중입니다. 다른 화상회의/녹음 프로그램을 종료한 후 다시 시도해 주세요.',
     errUnknownConnect: '연결에 실패했습니다',
+    errServer: '회의 서버에 연결하지 못했습니다. 인터넷이 되는지 확인한 뒤 "다시 시도"를 눌러 주세요.',
+    linkMe: '인터넷이 끊겼습니다. 다시 연결하는 중입니다… (와이파이나 랜선을 확인해 주세요)',
+    linkServer: '회의 서버와 연결이 끊겼습니다. 다시 연결하는 중입니다…',
+    linkCut: (who: string) => `${who}과의 연결이 끊겼습니다. 다시 연결하는 중입니다…`,
+    linkDropped: (who: string) =>
+      `${who}의 연결이 끊겨 회의에서 빠졌습니다. 인터넷이 돌아오면 저절로 다시 들어옵니다.`,
+    linkConnecting: (who: string) => `${who}과 연결하는 중입니다…`,
+    aloneCreated: (code: string) => `아직 아무도 없습니다. 다른 분에게 회의 코드(${code})를 알려 주세요.`,
+    aloneJoined: (code: string) =>
+      `아직 아무도 없습니다. 다른 분이 먼저 들어와 있다면 회의 코드(${code})가 맞는지 확인해 주세요.`,
     shareFailPrefix: '화면 공유 실패: ',
     noRecipients: '받을 사람이 없습니다. 다른 참가자가 입장한 후 다시 시도해 주세요.',
     unknownError: '알 수 없는 오류',
@@ -77,6 +88,9 @@ const STR = {
     listenOnlyBanner:
       '🎧 듣기 전용 모드 · 마이크 없이 입장하여 음성 발신은 불가하지만 다른 사람의 음성과 채팅은 정상적으로 이용 가능합니다.',
     dblClickExpand: '더블클릭으로 확대',
+    dblClickShrink: '더블클릭으로 작게',
+    enlarge: '크게 보기',
+    shrink: '작게 보기',
     zoomOutTip: '축소 (마우스 휠 아래로도 가능)',
     zoomOutAria: '축소',
     zoomResetTip: '원래 크기로 (100%)',
@@ -152,6 +166,16 @@ const STR = {
     errMicInUse:
       'The microphone is in use by another program. Please close other video call or recording apps and try again.',
     errUnknownConnect: 'Connection failed',
+    errServer: 'Could not reach the meeting server. Please check your internet connection, then press "Retry".',
+    linkMe: 'Your internet is disconnected. Reconnecting… (please check the Wi-Fi or the network cable)',
+    linkServer: 'Disconnected from the meeting server. Reconnecting…',
+    linkCut: (who: string) => `Disconnected from ${who}. Reconnecting…`,
+    linkDropped: (who: string) =>
+      `${who} lost the connection and dropped out. They will come back by themselves when their internet returns.`,
+    linkConnecting: (who: string) => `Connecting to ${who}…`,
+    aloneCreated: (code: string) => `No one else is here yet. Please tell the others the meeting code: ${code}`,
+    aloneJoined: (code: string) =>
+      `No one else is here yet. If the others are already in the meeting, please check the code: ${code}`,
     shareFailPrefix: 'Screen share failed: ',
     noRecipients: 'No one to send to. Please try again after another participant joins.',
     unknownError: 'Unknown error',
@@ -176,6 +200,9 @@ const STR = {
     listenOnlyBanner:
       '🎧 Listen-only mode · You joined without a microphone so you cannot send audio, but you can still hear others and use chat normally.',
     dblClickExpand: 'Double-click to expand',
+    dblClickShrink: 'Double-click to make it small',
+    enlarge: 'Enlarge',
+    shrink: 'Make small',
     zoomOutTip: 'Zoom out (mouse wheel down also works)',
     zoomOutAria: 'Zoom out',
     zoomResetTip: 'Reset to original size (100%)',
@@ -247,6 +274,8 @@ type Props = {
   roomCode: string;
   displayName: string;
   meetingTitle?: string;
+  /** I started this meeting myself (only the wording for "nobody is here yet" depends on it). */
+  created?: boolean;
   /** 나갈 때 부른다. 회의록을 엑셀로 저장했으면 그 안내를 넘겨 로비에서 보여 주게 한다(방이 사라지면 방 안의 알림도 사라지므로). */
   onLeave: (minutesSaved?: MinutesLeftInfo | null) => void;
 };
@@ -294,10 +323,8 @@ function classifyError(
         };
     }
   }
+  if (e instanceof ServerUnreachable) return { kind: 'network', msg: t.errServer };
   if (e instanceof Error) {
-    if (e.message.includes('시그널링') || e.message.includes('signaling')) {
-      return { kind: 'network', msg: e.message };
-    }
     return { kind: 'unknown', msg: e.message };
   }
   return { kind: 'unknown', msg: t.errUnknownConnect };
@@ -307,6 +334,7 @@ export default function MeetingRoom({
   roomCode,
   displayName,
   meetingTitle,
+  created,
   onLeave,
 }: Props) {
   const [peers, setPeers] = useState<RemotePeer[]>([]);
@@ -318,6 +346,8 @@ export default function MeetingRoom({
   const [shareHeld, setShareHeld] = useState<HeldBack>({ small: [], paused: [] });
   // How everyone's internet and PC are doing (antenna bars beside the names).
   const [people, setPeople] = useState<Map<string, PersonState>>(new Map());
+  // Who is cut off, still being connected, or whether nobody is here yet.
+  const [link, setLink] = useState<MeetingLink | null>(null);
   // Who took over the screen share from me (shown for a few seconds).
   const [shareTakenBy, setShareTakenBy] = useState<string | null>(null);
   const sharedStreamRef = useRef<MediaStream | null>(null);
@@ -329,6 +359,9 @@ export default function MeetingRoom({
   const [listenOnly, setListenOnly] = useState(false);
   const [copied, setCopied] = useState(false);
   const [expandedId, setExpandedId] = useState<string | null>(null);
+  // A screen somebody shares is enlarged by itself, unless the viewer made it small (see shareFocus.ts).
+  const [shareFocus] = useState(() => new ShareFocus());
+  const resizedAtRef = useRef(-Infinity);
 
   // Right (chat) panel state
   const [chatOpen, setChatOpen] = useState(false);
@@ -589,6 +622,8 @@ export default function MeetingRoom({
             },
             onScreenHeldBack: setShareHeld,
             onPeopleState: setPeople,
+            onMeetingLink: setLink,
+            onScreenStop: (peerId) => shareFocus.ended(peerId),
             onShareTaken: (byName) => {
               stopMyShare(generatedId);
               setShareTakenBy(byName);
@@ -616,6 +651,12 @@ export default function MeetingRoom({
           // Stale saved deviceId - clear it so retry uses default
           localStorage.removeItem('selectedMicId');
         }
+        if (kind === 'network') {
+          // Otherwise it keeps trying in the background and joins the meeting — microphone on — behind the error screen.
+          meshRef.current?.close();
+          signalingRef.current?.close();
+          localStreamRef.current?.getTracks().forEach((t) => t.stop());
+        }
         setErrorKind(kind);
         setErrorMsg(msg);
         setStatus('error');
@@ -633,8 +674,9 @@ export default function MeetingRoom({
       sharedStreamRef.current = null;
       setScreenStream(null);
       setSharing(false);
+      setLink(null);
     };
-  }, [roomCode, displayName, retryNonce, listenOnly, hub, minutes, stopMyShare]);
+  }, [roomCode, displayName, retryNonce, listenOnly, hub, minutes, stopMyShare, shareFocus]);
 
   useEffect(() => {
     if (!shareTakenBy) return;
@@ -838,46 +880,19 @@ export default function MeetingRoom({
     return () => videoTrack.removeEventListener('ended', onEnded);
   }, [screenStream, stopMyShare, myId]);
 
+  const room = useMemo<Room>(
+    () => ({
+      screens: peers.filter((p) => p.stream.getVideoTracks().length > 0).map((p) => p.peerId),
+      own: screenStream ? SCREEN_SELF_ID : null,
+      people: peers.map((p) => p.peerId),
+    }),
+    [peers, screenStream]
+  );
   useEffect(() => {
-    if (!expandedId) return;
-    if (expandedId === SELF_ID) return;
-    if (expandedId === SCREEN_SELF_ID) {
-      if (!screenStream) setExpandedId(null);
-      return;
-    }
-    if (!peers.find((p) => p.peerId === expandedId)) {
-      setExpandedId(null);
-    }
-  }, [expandedId, peers, screenStream]);
-
-  // The screen I had enlarged was replaced by someone else's (only one is shared at a time): keep the shared
-  // screen enlarged instead of leaving an empty tile there.
-  const watchedRef = useRef<{ id: string; lostAt: number | null } | null>(null);
-  useEffect(() => {
-    const isOn = (id: string) =>
-      id === SCREEN_SELF_ID
-        ? !!screenStream
-        : peers.some((p) => p.peerId === id && p.stream.getVideoTracks().length > 0);
-    if (expandedId && isOn(expandedId)) {
-      watchedRef.current = { id: expandedId, lostAt: null };
-      return;
-    }
-    const watched = watchedRef.current;
-    if (!watched) return;
-    // Closed by hand, or something else was enlarged since.
-    if (isOn(watched.id) || (expandedId && expandedId !== watched.id)) {
-      watchedRef.current = null;
-      return;
-    }
-    watched.lostAt ??= Date.now();
-    if (Date.now() - watched.lostAt > 5000) {
-      watchedRef.current = null;
-      return;
-    }
-    const next = peers.find((p) => isOn(p.peerId));
-    if (next) setExpandedId(next.peerId);
-    else if (screenStream) setExpandedId(null);
-  }, [expandedId, peers, screenStream]);
+    const next = shareFocus.next(expandedId, room, Date.now());
+    const here = next === SELF_ID || next === room.own || (next !== null && room.people.includes(next));
+    setExpandedId(here ? next : null);
+  }, [expandedId, room, shareFocus]);
 
   // Mark chat as read when chat panel is open
   useEffect(() => {
@@ -886,9 +901,15 @@ export default function MeetingRoom({
     }
   }, [chatOpen, messages.length]);
 
+  const resizeByHand = (next: string | null) => {
+    resizedAtRef.current = performance.now();
+    shareFocus.byHand(next, room);
+    setExpandedId(next);
+  };
+  // The second half of a double click on "make small" must not count for the tile or button that appears under the mouse.
+  const justResized = () => performance.now() - resizedAtRef.current < 500;
   const toggleExpand = (id: string) => {
-    watchedRef.current = null; // closed by hand: do not open the next shared screen by itself
-    setExpandedId((prev) => (prev === id ? null : id));
+    if (!justResized()) resizeByHand(expandedId === id ? null : id);
   };
 
   const toggleMute = () => {
@@ -1201,6 +1222,18 @@ export default function MeetingRoom({
     return shareHeld.paused.length > 0 ? t.sharePaused(reason) : t.shareSmall(reason);
   })();
 
+  // What is going on with the connections, the most serious thing only.
+  const linkNotice = ((): { text: string; bad: boolean } | null => {
+    if (!link) return null;
+    const who = (names: string[]) => t.heldNames(names.slice(0, 3), names.length - 3);
+    if (link.me) return { text: link.me === 'internet' ? t.linkMe : t.linkServer, bad: true };
+    if (link.cut.length > 0) return { text: t.linkCut(who(link.cut)), bad: true };
+    if (link.dropped.length > 0) return { text: t.linkDropped(who(link.dropped)), bad: true };
+    if (link.connecting.length > 0) return { text: t.linkConnecting(who(link.connecting)), bad: false };
+    if (link.alone) return { text: created ? t.aloneCreated(roomCode) : t.aloneJoined(roomCode), bad: false };
+    return null;
+  })();
+
   // Self is considered "speaking" only when not muted and not listen-only.
   const selfSpeaking = !muted && !listenOnly && speakers.has(SELF_ID);
 
@@ -1246,6 +1279,9 @@ export default function MeetingRoom({
           signal={people.get(peer.peerId)}
           focused={expandedId === peer.peerId}
           onDoubleClick={() => toggleExpand(peer.peerId)}
+          onEnlarge={() => {
+            if (!justResized()) resizeByHand(peer.peerId);
+          }}
           myId={myId}
           hub={hub}
           sendAnnotation={sendAnnotation}
@@ -1331,7 +1367,7 @@ export default function MeetingRoom({
     }
     if (!focusHasVideo) {
       if (activeScreenIds.length === 1) {
-        setExpandedId(activeScreenIds[0]);
+        resizeByHand(activeScreenIds[0]);
       } else {
         setAnnotateHint(true);
         if (annotateHintTimerRef.current) clearTimeout(annotateHintTimerRef.current);
@@ -1643,6 +1679,11 @@ export default function MeetingRoom({
         </div>
       </header>
 
+      {linkNotice && (
+        <div className={`banner ${linkNotice.bad ? 'banner-cut' : 'banner-info'}`} role="status">
+          {linkNotice.text}
+        </div>
+      )}
       {listenOnly && (
         <div className="banner banner-info">
           {t.listenOnlyBanner}
@@ -1668,6 +1709,7 @@ export default function MeetingRoom({
       )}
 
       <main className={`meeting-area ${expandedId ? 'has-focus' : ''}`}>
+        <div className="meeting-stage">
         {focusedTile && (
           <section
             className={`focus-area ${focusHasVideo ? 'focus-area-zoomable' : ''}`}
@@ -1691,6 +1733,9 @@ export default function MeetingRoom({
             {focusedTile.node}
             {focusHasVideo && (
               <div className="zoom-controls">
+                <button type="button" className="zoom-shrink" onClick={() => resizeByHand(null)}>
+                  {t.shrink}
+                </button>
                 <button
                   type="button"
                   onClick={zoomOut}
@@ -1725,6 +1770,7 @@ export default function MeetingRoom({
             <Fragment key={t.id}>{t.node}</Fragment>
           ))}
         </section>
+        </div>
       </main>
 
       <footer className="control-bar">
@@ -2122,7 +2168,7 @@ function SelfTile({
     <div
       className={`tile tile-self ${focused ? 'tile-focused' : ''} ${speaking ? 'tile-speaking' : ''}`}
       onDoubleClick={onDoubleClick}
-      title={t.dblClickExpand}
+      title={focused ? t.dblClickShrink : t.dblClickExpand}
     >
       <div className="tile-avatar">{name.slice(0, 1).toUpperCase()}</div>
       <div className="tile-name">
@@ -2170,7 +2216,7 @@ function SelfScreenTile({
       ref={tileRef}
       className={`tile tile-screen-preview ${focused ? 'tile-focused' : ''}`}
       onDoubleClick={onDoubleClick}
-      title={t.dblClickExpand}
+      title={focused ? t.dblClickShrink : t.dblClickExpand}
     >
       <video ref={videoRef} autoPlay playsInline muted />
       <AnnotationCanvas
@@ -2228,6 +2274,7 @@ function PeerTile({
   signal,
   focused,
   onDoubleClick,
+  onEnlarge,
   myId,
   hub,
   sendAnnotation,
@@ -2238,6 +2285,7 @@ function PeerTile({
   signal?: PersonState;
   focused?: boolean;
   onDoubleClick?: () => void;
+  onEnlarge: () => void;
   myId: string;
   hub: AnnotationHub;
   sendAnnotation: (screenOwnerId: string, body: AnnotationBody) => void;
@@ -2264,7 +2312,7 @@ function PeerTile({
       ref={tileRef}
       className={`tile ${focused ? 'tile-focused' : ''} ${speaking ? 'tile-speaking' : ''}`}
       onDoubleClick={onDoubleClick}
-      title={t.dblClickExpand}
+      title={focused ? t.dblClickShrink : t.dblClickExpand}
     >
       {hasVideo ? (
         <>
@@ -2279,6 +2327,11 @@ function PeerTile({
             annotateOn={annotateOn}
             sendAnnotation={sendAnnotation}
           />
+          {!focused && (
+            <button type="button" className="tile-enlarge" onClick={onEnlarge}>
+              {t.enlarge}
+            </button>
+          )}
         </>
       ) : (
         <div className="tile-avatar">{peer.displayName.slice(0, 1).toUpperCase()}</div>

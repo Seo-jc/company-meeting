@@ -14,6 +14,9 @@ const STR = {
     wordSlow: '느림',
     wordBetween: '연결 느림',
     wordPc: 'PC 바쁨',
+    cut: '연결이 끊겼습니다. 다시 연결하는 중입니다',
+    unknown: '지금은 연결 상태를 알 수 없습니다',
+    wordCut: '끊김',
   },
   en: {
     good: 'Internet: good',
@@ -27,6 +30,9 @@ const STR = {
     wordSlow: 'Slow',
     wordBetween: 'Slow link',
     wordPc: 'PC busy',
+    cut: 'Disconnected. Reconnecting',
+    unknown: 'The connection cannot be checked right now',
+    wordCut: 'Disconnected',
   },
 };
 
@@ -36,16 +42,22 @@ export default function SignalBars({ state, self }: { state: PersonState | undef
   if (!state) return null;
   const { level, cause } = state;
   const tip =
-    cause === 'pc' ? (self ? t.pcSelf : t.pc) : cause === 'between' ? t.between : [t.good, t.fair, t.unstable, t.slow][level];
+    cause === 'cut' || cause === 'unknown'
+      ? t[cause]
+      : cause === 'pc'
+        ? (self ? t.pcSelf : t.pc)
+        : cause === 'between' ? t.between : [t.good, t.fair, t.unstable, t.slow][level];
   const word =
     cause === 'pc'
       ? t.wordPc
-      : cause === 'between'
-        ? // Nothing shows that it is me: say it once, beside the other person.
-          self ? null : t.wordBetween
-        : level === 3 ? t.wordSlow : level === 2 ? t.wordUnstable : null;
+      : cause === 'cut'
+        ? t.wordCut
+        : cause === 'between'
+          ? // Nothing shows that it is me: say it once, beside the other person.
+            self ? null : t.wordBetween
+          : level === 3 ? t.wordSlow : level === 2 ? t.wordUnstable : null;
   return (
-    <span className={`signal signal-${cause === 'pc' ? 'pc' : level}`} title={tip}>
+    <span className={`signal signal-${cause === 'pc' || cause === 'unknown' ? cause : level}`} title={tip}>
       <span className="signal-bars" role="img" aria-label={tip}>
         <i />
         <i />
