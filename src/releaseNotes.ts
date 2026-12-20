@@ -42,7 +42,7 @@ export function localizeNote(n: ReleaseNote, lang: Lang): LocalReleaseNote {
 export const RELEASE_NOTES: ReleaseNote[] = [
   {
     version: '1.13.5',
-    date: '2026-12-20',
+    date: '2026-12-21',
     added: {
       ko: [
         '누가 화면을 공유하면 그 화면이 저절로 크게 열립니다. "작게 보기"를 누르면 원래대로 돌아가고, 그 공유가 끝날 때까지 작게 있습니다',
